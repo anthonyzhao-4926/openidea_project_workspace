@@ -363,19 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn refresh_state_falls_back_to_legacy_root() {
-        // When the array is unset, the legacy single-string root is used.
-        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
-        _m.set_setting("projectsRoot", "\"/r\"");
-        _m.add_external_file("/r/a/.keep", "");
-        let ViewState::Projects { items, .. } = refresh_state() else {
-            panic!()
-        };
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].name, "a");
-    }
-
-    #[test]
     fn refresh_state_merges_multiple_roots_and_reports_failure() {
         // Two roots: /ok scans a project, /bad has no grant and fails.
         let _m = MockHost::install().with_capabilities(&["fs.read:/ok", "storage"]);

@@ -6,12 +6,6 @@
       "description": "Directories whose one-level subfolders are scanned as projects.",
       "items": { "type": "string" },
       "default": []
-    },
-    "projectsRoot": {
-      "type": "string",
-      "title": "Projects root path (legacy)",
-      "description": "Legacy single root; used only when the list above is empty.",
-      "default": ""
     }
   }
 }
