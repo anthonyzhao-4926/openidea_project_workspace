@@ -1,0 +1,21 @@
+id = "zhaoxin.project-manager"
+name = "Project Manager"
+version = "0.1.0"
+description = "Scan folders as projects, open them in new windows, and create workspaces with git worktrees."
+engines.openidea = "^1.26"
+wasm = "dist/plugin.wasm"
+categories = ["tools"]
+activation = ["on-command:configure-root"]
+
+[capabilities]
+required = ["project.read", "process:git", "storage"]
+optional = ["fs.read:~/"]
+
+[[contributes.settings]]
+title = "Project Manager"
+schema = "settings/schema.json"
+
+[[contributes.commands]]
+id = "configure-root"
+title = "Project Manager: Configure Projects Root"
+category = "Project Manager"

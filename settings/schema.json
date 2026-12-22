@@ -1,0 +1,10 @@
+{
+  "properties": {
+    "projectsRoot": {
+      "type": "string",
+      "title": "Projects root path",
+      "description": "Absolute path whose one-level subfolders are scanned as projects.",
+      "default": ""
+    }
+  }
+}
