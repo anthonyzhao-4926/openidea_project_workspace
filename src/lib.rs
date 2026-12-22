@@ -1,4 +1,5 @@
 mod model;
+mod settings;
 mod store;
 
 use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
