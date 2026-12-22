@@ -22,7 +22,12 @@ pub fn plan(entry: &WorkspaceEntry) -> Action {
             let abs = match rel.starts_with('/') {
                 true => rel.to_string(),
                 false => {
-                    let parent = entry.project_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    let parent = entry
+                        .project_path
+                        .trim_end_matches('/')
+                        .rsplit_once('/')
+                        .map(|(p, _)| p)
+                        .unwrap_or("");
                     format!("{}/{}", parent.trim_end_matches('/'), rel)
                 }
             };

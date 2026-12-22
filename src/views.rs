@@ -200,9 +200,14 @@ fn start_draft(main: &mut crate::Main) -> Result<(), Error> {
     if roots.is_empty() {
         return Err(Error::Failed("Configure projects root paths first.".into()));
     }
-    let (items, _failed) = scanner::scan_all(&roots);
+    let (items, failed) = scanner::scan_all(&roots);
     if items.is_empty() {
-        return Err(Error::Failed("No projects to select.".into()));
+        let detail = if failed.is_empty() {
+            "No projects to select.".to_string()
+        } else {
+            format!("No projects scanned:\n{}", failed.join("\n"))
+        };
+        return Err(Error::Failed(detail));
     }
     let pick_items: Vec<openidea_plugin::PickItem> = items
         .iter()
