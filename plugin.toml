@@ -5,7 +5,7 @@ description = "Scan folders as projects, open them in new windows, and create wo
 engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 categories = ["tools"]
-activation = ["on-command:configure-root"]
+activation = ["on-view:projects", "on-command:configure-root"]
 
 [capabilities]
 required = ["project.read", "process:git", "storage"]
@@ -15,7 +15,23 @@ optional = ["fs.read:~/"]
 title = "Project Manager"
 schema = "settings/schema.json"
 
+[[contributes.views]]
+id = "projects"
+title = "Projects"
+icon = "folder"
+location = "left"
+
 [[contributes.commands]]
 id = "configure-root"
 title = "Project Manager: Configure Projects Root"
+category = "Project Manager"
+
+[[contributes.commands]]
+id = "create-workspace"
+title = "Project Manager: Create Workspace"
+category = "Project Manager"
+
+[[contributes.commands]]
+id = "refresh"
+title = "Project Manager: Refresh Projects"
 category = "Project Manager"
