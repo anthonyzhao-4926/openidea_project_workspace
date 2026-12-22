@@ -9,8 +9,9 @@ pub enum ViewState {
     /// A plain message, shown with a `configure` button so the user can open
     /// Settings when no root is set or a scan failed.
     Message(String),
-    /// The scanned project list and the currently selected key.
-    Projects { items: Vec<Project>, selected: Option<String> },
+    /// The scanned project list and the currently selected key, plus any
+    /// per-root scan failures (shown as the view's status line).
+    Projects { items: Vec<Project>, selected: Option<String>, failures: Vec<String> },
     /// The in-memory workspace table being edited.
     Draft(WorkspaceDraft),
 }
@@ -29,7 +30,10 @@ const COLUMNS: &[&str] = &["Project", "Worktree", "Worktree dir", "Branch", "New
 /// in a command context.
 pub fn handle_command(main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Result<Option<String>, Error> {
     match id {
+        // Reset to Loading so the next render rescans; a plain refresh_view
+        // would just redraw the stale state.
         "refresh" | "configure-root" => {
+            main.state = ViewState::Loading;
             host::refresh_view(VIEW_ID);
             Ok(None)
         }
@@ -42,14 +46,19 @@ pub fn handle_command(main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Re
     }
 }
 
-fn render_projects(items: &[Project]) -> View {
+fn render_projects(items: &[Project], failures: &[String]) -> View {
     let list: Vec<ListItem> = items
         .iter()
         .map(|p| ListItem::new(&p.path, &p.name).detail(&p.path))
         .collect();
-    View::new(Body::List(list))
+    let view = View::new(Body::List(list))
         .button(Button::new("refresh", "Refresh").icon("refresh"))
-        .button(Button::new("new-workspace", "New Workspace").icon("plus"))
+        .button(Button::new("new-workspace", "New Workspace").icon("plus"));
+    if failures.is_empty() {
+        view
+    } else {
+        view.status(&format!("⚠ {} root(s) failed: {}", failures.len(), failures.join("; ")))
+    }
 }
 
 fn render_message(text: &str) -> View {
@@ -95,7 +104,7 @@ impl Views for crate::Main {
         Ok(match &self.state {
             ViewState::Loading => View::message("Loading…"),
             ViewState::Message(t) => render_message(t),
-            ViewState::Projects { items, .. } => render_projects(items),
+            ViewState::Projects { items, failures, .. } => render_projects(items, failures),
             ViewState::Draft(d) => render_draft(d),
         })
     }
@@ -148,20 +157,24 @@ impl Views for crate::Main {
     }
 }
 
-/// Re-scan from the configured root, returning the next view state.
+/// Re-scan from the configured roots, returning the next view state.
+///
+/// All roots are scanned; one failing root (denied grant, missing directory)
+/// doesn't hide the others' projects — its error is appended to the status.
 fn refresh_state() -> ViewState {
-    match settings::projects_root() {
-        None => ViewState::Message("Configure a projects root path in Settings.".into()),
-        Some(root) => match scanner::scan_projects(&root) {
-            Ok(items) if items.is_empty() => {
-                ViewState::Message("No projects found under the configured root.".into())
-            }
-            Ok(items) => ViewState::Projects { items, selected: None },
-            Err(Error::Denied(cap)) => ViewState::Message(format!(
-                "Access denied ({cap}). Grant fs.read for the path in Settings › Plugins › Permissions."
-            )),
-            Err(e) => ViewState::Message(format!("Scan failed: {e}")),
-        },
+    let roots = settings::projects_roots();
+    if roots.is_empty() {
+        return ViewState::Message("Configure projects root paths in Settings.".into());
+    }
+    let (items, failures) = scanner::scan_all(&roots);
+    if items.is_empty() {
+        if failures.is_empty() {
+            ViewState::Message("No projects found under the configured roots.".into())
+        } else {
+            ViewState::Message(format!("No projects scanned.\n{}", failures.join("\n")))
+        }
+    } else {
+        ViewState::Projects { items, selected: None, failures }
     }
 }
 
@@ -183,8 +196,11 @@ fn apply_cell(main: &mut crate::Main, row: u32, column: u32, value: String) {
 
 /// Begin a workspace draft: pick projects and a name, then show the table.
 fn start_draft(main: &mut crate::Main) -> Result<(), Error> {
-    let root = settings::projects_root().ok_or_else(|| Error::Failed("Configure a projects root first.".into()))?;
-    let items = scanner::scan_projects(&root)?;
+    let roots = settings::projects_roots();
+    if roots.is_empty() {
+        return Err(Error::Failed("Configure projects root paths first.".into()));
+    }
+    let (items, _failed) = scanner::scan_all(&roots);
     if items.is_empty() {
         return Err(Error::Failed("No projects to select.".into()));
     }
@@ -199,7 +215,7 @@ fn start_draft(main: &mut crate::Main) -> Result<(), Error> {
     let chosen = host::pick_many("Select projects for the workspace", &pick_items)?.ok_or(Error::Cancelled)?;
     let name = host::input("Workspace name", Some("workspace"))?.ok_or(Error::Cancelled)?;
     let selected: Vec<Project> = items.into_iter().filter(|p| chosen.contains(&p.path)).collect();
-    let draft = WorkspaceDraft::from_projects(&name, &root, &selected);
+    let draft = WorkspaceDraft::from_projects(&name, &selected);
     main.state = ViewState::Draft(draft);
     Ok(())
 }
@@ -225,11 +241,8 @@ fn create_workspace(main: &mut crate::Main, ctx: &Invocation) -> Result<(), Erro
     let project = ctx
         .project()
         .ok_or_else(|| Error::Failed("Open a project window to run git in.".into()))?;
-    let (draft, scan_root) = match std::mem::replace(&mut main.state, ViewState::Loading) {
-        ViewState::Draft(d) => {
-            let scan_root = d.scan_root.clone();
-            (d, scan_root)
-        }
+    let draft = match std::mem::replace(&mut main.state, ViewState::Loading) {
+        ViewState::Draft(d) => d,
         other => {
             main.state = other;
             return Ok(());
@@ -245,7 +258,7 @@ fn create_workspace(main: &mut crate::Main, ctx: &Invocation) -> Result<(), Erro
         }
         task.report(i as u32, Some(total), Some(&row.project.name));
         let entry = row.to_entry();
-        let action = crate::git::plan(&entry, &scan_root, &draft.name);
+        let action = crate::git::plan(&entry);
         match crate::git::run(&action, &project, &task) {
             Ok(()) => ok_entries.push(entry),
             Err(Error::Cancelled) => break,
@@ -308,7 +321,7 @@ mod tests {
     #[test]
     fn cell_edit_toggles_worktree_and_branch() {
         let _m = MockHost::install();
-        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a")]);
+        let d = WorkspaceDraft::from_projects("ws", &[proj("a")]);
         let mut main = crate::Main { state: ViewState::Draft(d) };
         apply_cell(&mut main, 0, 1, "false".into());
         apply_cell(&mut main, 0, 3, "feat/z".into());
@@ -331,16 +344,63 @@ mod tests {
     #[test]
     fn refresh_state_projects_when_scanned() {
         let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
-        _m.set_setting("projectsRoot", "\"/r\"");
+        _m.set_setting("projectsRoots", r#"["/r"]"#);
         _m.add_external_file("/r/a/.keep", "");
         _m.add_external_file("/r/b/.keep", "");
-        let ViewState::Projects { items, .. } = refresh_state() else {
+        let ViewState::Projects { items, failures, .. } = refresh_state() else {
             panic!()
         };
         assert_eq!(
             items.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             vec!["a", "b"]
         );
+        assert!(failures.is_empty());
+    }
+
+    #[test]
+    fn refresh_state_falls_back_to_legacy_root() {
+        // When the array is unset, the legacy single-string root is used.
+        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
+        _m.set_setting("projectsRoot", "\"/r\"");
+        _m.add_external_file("/r/a/.keep", "");
+        let ViewState::Projects { items, .. } = refresh_state() else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "a");
+    }
+
+    #[test]
+    fn refresh_state_merges_multiple_roots_and_reports_failure() {
+        // Two roots: /ok scans a project, /bad has no grant and fails.
+        let _m = MockHost::install().with_capabilities(&["fs.read:/ok", "storage"]);
+        _m.set_setting("projectsRoots", r#"["/ok", "/bad"]"#);
+        _m.add_external_file("/ok/x/.keep", "");
+        let ViewState::Projects { items, failures, .. } = refresh_state() else {
+            panic!()
+        };
+        assert_eq!(items.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), vec!["x"]);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].starts_with("/bad"));
+    }
+
+    #[test]
+    fn refresh_rescans_after_setting_change() {
+        // Resetting to Loading (what the refresh command does) makes the next
+        // render rescan — a stale list picks up newly added folders.
+        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
+        _m.set_setting("projectsRoots", r#"["/r"]"#);
+        _m.add_external_file("/r/a/.keep", "");
+        let inv = _m.invocation();
+        let mut main = crate::Main::default();
+        main.render(VIEW_ID, None, &inv).unwrap();
+        assert!(matches!(main.state, ViewState::Projects { .. }));
+        // A new folder appears on disk; the refresh path must pick it up.
+        _m.add_external_file("/r/b/.keep", "");
+        main.state = ViewState::Loading;
+        main.render(VIEW_ID, None, &inv).unwrap();
+        let ViewState::Projects { items, .. } = &main.state else { panic!() };
+        assert_eq!(items.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), vec!["a", "b"]);
     }
 
     #[test]
@@ -349,7 +409,7 @@ mod tests {
         // resets the thread-local state, so calling it again would drop the
         // `opened_projects` record we are asserting on.
         let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
-        _m.set_setting("projectsRoot", "\"/r\"");
+        _m.set_setting("projectsRoots", r#"["/r"]"#);
         _m.add_external_file("/r/a/.keep", "");
         let mut main = crate::Main::default();
         main.state = refresh_state();
@@ -376,7 +436,7 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a"), proj("b")]);
+        let d = WorkspaceDraft::from_projects("ws", &[proj("a"), proj("b")]);
         let mut main = crate::Main { state: ViewState::Draft(d) };
         create_workspace(&mut main, &_m.invocation()).unwrap();
 
@@ -411,7 +471,7 @@ mod tests {
                 stderr: "worktree exists".into(),
             })
         });
-        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a"), proj("b")]);
+        let d = WorkspaceDraft::from_projects("ws", &[proj("a"), proj("b")]);
         let mut main = crate::Main { state: ViewState::Draft(d) };
         create_workspace(&mut main, &_m.invocation()).unwrap();
 
@@ -431,7 +491,7 @@ mod tests {
         // without first clobbering the state to Loading. The draft survives.
         let _m = MockHost::install().with_capabilities(&["process:git", "project.read", "storage"]);
         _m.set_project_root(None); // no invoking project
-        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a")]);
+        let d = WorkspaceDraft::from_projects("ws", &[proj("a")]);
         let mut main = crate::Main { state: ViewState::Draft(d) };
         let err = create_workspace(&mut main, &_m.invocation()).unwrap_err();
         assert!(matches!(err, Error::Failed(_)));
@@ -448,7 +508,7 @@ mod tests {
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
         });
-        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a")]);
+        let d = WorkspaceDraft::from_projects("ws", &[proj("a")]);
         let mut main = crate::Main { state: ViewState::Draft(d) };
         let inv = _m.invocation();
         // No cancellation here, but the flow completes; assert handle returns Ok.

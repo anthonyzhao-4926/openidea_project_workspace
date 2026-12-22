@@ -8,20 +8,23 @@ pub enum Action {
     Checkout { args: Vec<String> },
 }
 
-/// Resolve an entry into an action. `scan_root` is the base for relative
-/// worktree dirs; `ws_name` is unused in v1 (kept for future naming).
+/// Resolve an entry into an action.
 ///
 /// `worktree_dir` must be an absolute path (starting with `/`) or a path
-/// relative to `scan_root`; `~` is not supported — [`process::run`](crate::git::run)
-/// does not invoke a shell, so git would treat `~/foo` as a literal directory
-/// name rather than expanding it.
-pub fn plan(entry: &WorkspaceEntry, scan_root: &str, _ws_name: &str) -> Action {
+/// relative to the project's own parent directory — the worktree for
+/// `~/work/api` with dir `api-ws1` lands at `~/work/api-ws1`, so a worktree
+/// stays beside its project under any set of scan roots. `~` is not
+/// supported — [`run`](crate::git::run) does not invoke a shell, so git
+/// would treat `~/foo` as a literal directory name rather than expanding it.
+pub fn plan(entry: &WorkspaceEntry) -> Action {
     match (&entry.worktree_dir, &entry.branch) {
         (Some(rel), branch) => {
-            let abs = if rel.starts_with('/') {
-                rel.to_string()
-            } else {
-                format!("{}/{}", scan_root.trim_end_matches('/'), rel)
+            let abs = match rel.starts_with('/') {
+                true => rel.to_string(),
+                false => {
+                    let parent = entry.project_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    format!("{}/{}", parent.trim_end_matches('/'), rel)
+                }
             };
             let args = match (branch, entry.create_branch) {
                 (Some(b), true) => vec!["worktree".into(), "add".into(), "-b".into(), b.clone(), abs],
@@ -81,49 +84,49 @@ mod tests {
     #[test]
     fn worktree_new_branch() {
         let e = entry(Some("a-ws1"), Some("feat/x"), true);
-        let Action::Worktree { args } = plan(&e, "/root", "ws1") else { panic!() };
-        assert_eq!(args, vec!["worktree", "add", "-b", "feat/x", "/root/a-ws1"]);
+        let Action::Worktree { args } = plan(&e) else { panic!() };
+        assert_eq!(args, vec!["worktree", "add", "-b", "feat/x", "/p/a-ws1"]);
     }
 
     #[test]
     fn worktree_existing_branch() {
         let e = entry(Some("a-ws1"), Some("main"), false);
-        let Action::Worktree { args } = plan(&e, "/root", "ws1") else { panic!() };
-        assert_eq!(args, vec!["worktree", "add", "/root/a-ws1", "main"]);
+        let Action::Worktree { args } = plan(&e) else { panic!() };
+        assert_eq!(args, vec!["worktree", "add", "/p/a-ws1", "main"]);
     }
 
     #[test]
     fn worktree_no_branch() {
         let e = entry(Some("a-ws1"), None, false);
-        let Action::Worktree { args } = plan(&e, "/root", "ws1") else { panic!() };
-        assert_eq!(args, vec!["worktree", "add", "/root/a-ws1"]);
+        let Action::Worktree { args } = plan(&e) else { panic!() };
+        assert_eq!(args, vec!["worktree", "add", "/p/a-ws1"]);
     }
 
     #[test]
     fn worktree_absolute_dir_kept() {
         let e = entry(Some("/abs/dir"), Some("b"), true);
-        let Action::Worktree { args } = plan(&e, "/root", "ws1") else { panic!() };
+        let Action::Worktree { args } = plan(&e) else { panic!() };
         assert_eq!(args, vec!["worktree", "add", "-b", "b", "/abs/dir"]);
     }
 
     #[test]
     fn checkout_create() {
         let e = entry(None, Some("b"), true);
-        let Action::Checkout { args } = plan(&e, "/root", "ws1") else { panic!() };
+        let Action::Checkout { args } = plan(&e) else { panic!() };
         assert_eq!(args, vec!["checkout", "-b", "b"]);
     }
 
     #[test]
     fn checkout_existing() {
         let e = entry(None, Some("b"), false);
-        let Action::Checkout { args } = plan(&e, "/root", "ws1") else { panic!() };
+        let Action::Checkout { args } = plan(&e) else { panic!() };
         assert_eq!(args, vec!["checkout", "b"]);
     }
 
     #[test]
     fn no_op_when_nothing_configured() {
         let e = entry(None, None, false);
-        assert!(matches!(plan(&e, "/root", "ws1"), Action::None));
+        assert!(matches!(plan(&e), Action::None));
     }
 
     #[test]
@@ -137,11 +140,11 @@ mod tests {
         let project = _m.invocation().project().expect("project");
         let task = openidea_plugin::host::begin_task("t", false);
         let e = entry(Some("a-ws1"), Some("feat/x"), true);
-        let action = plan(&e, "/root", "ws1");
+        let action = plan(&e);
         run(&action, &project, &task).unwrap();
         let runs = _m.process_runs();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].args, vec!["worktree", "add", "-b", "feat/x", "/root/a-ws1"]);
+        assert_eq!(runs[0].args, vec!["worktree", "add", "-b", "feat/x", "/p/a-ws1"]);
         assert_eq!(runs[0].cwd.as_deref(), Some("/p"));
     }
 
@@ -154,7 +157,7 @@ mod tests {
         });
         let project = _m.invocation().project().expect("project");
         let task = openidea_plugin::host::begin_task("t", false);
-        let action = plan(&entry(Some("a-ws1"), Some("feat/x"), true), "/root", "ws1");
+        let action = plan(&entry(Some("a-ws1"), Some("feat/x"), true));
         let err = run(&action, &project, &task).unwrap_err();
         assert!(matches!(err, Error::Failed(m) if m == "bad"));
     }
