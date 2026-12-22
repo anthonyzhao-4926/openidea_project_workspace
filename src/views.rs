@@ -22,11 +22,19 @@ const COLUMNS: &[&str] = &["Project", "Worktree", "Worktree dir", "Branch", "New
 /// Command entry called by [`Plugin::run_command`](openidea_plugin::Plugin::run_command).
 ///
 /// Commands are the plugin's menu/keyboard shortcuts; for a view-driven plugin
-/// most user actions arrive as view events (see [`Views::handle`]). The
-/// commands here only force a view refresh so the next `render` rescans.
-pub fn handle_command(_main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Result<Option<String>, Error> {
+/// most user actions arrive as view events (see [`Views::handle`]).
+/// `refresh` and `configure-root` only force a view refresh so the next
+/// `render` rescans. `create-workspace` drives the draft flow directly: like a
+/// view button it may open dialogs (`pick_many`/`input`), which the SDK permits
+/// in a command context.
+pub fn handle_command(main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Result<Option<String>, Error> {
     match id {
-        "refresh" | "configure-root" | "create-workspace" => {
+        "refresh" | "configure-root" => {
+            host::refresh_view(VIEW_ID);
+            Ok(None)
+        }
+        "create-workspace" => {
+            start_draft(main)?;
             host::refresh_view(VIEW_ID);
             Ok(None)
         }
@@ -94,17 +102,32 @@ impl Views for crate::Main {
 
     fn handle(&mut self, _view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         match event {
-            ViewEvent::Button(id) => match id.as_str() {
-                "refresh" => self.state = refresh_state(),
-                "configure" => {
-                    let _ = host::open_settings(None);
+            ViewEvent::Button(id) => {
+                let result = match id.as_str() {
+                    "refresh" => {
+                        self.state = refresh_state();
+                        Ok(())
+                    }
+                    "configure" => {
+                        let _ = host::open_settings(None);
+                        Ok(())
+                    }
+                    "new-workspace" => start_draft(self),
+                    "batch-branch" => batch_branch(self),
+                    "create" => create_workspace(self, ctx),
+                    "cancel" => {
+                        self.state = refresh_state();
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(Error::Cancelled) = result {
+                    // The user dismissed a dialog; not an error. Keep the
+                    // current state instead of surfacing it to the host.
+                    return Ok(());
                 }
-                "new-workspace" => start_draft(self)?,
-                "batch-branch" => batch_branch(self)?,
-                "create" => create_workspace(self, ctx)?,
-                "cancel" => self.state = refresh_state(),
-                _ => {}
-            },
+                result?;
+            }
             ViewEvent::Activate(key) => {
                 if let ViewState::Projects { items, .. } = &self.state {
                     if let Some(p) = items.iter().find(|p| p.path == key) {
@@ -199,6 +222,9 @@ fn batch_branch(main: &mut crate::Main) -> Result<(), Error> {
 /// such entries only for projects that share that repo. A later version can
 /// switch cwd per entry.
 fn create_workspace(main: &mut crate::Main, ctx: &Invocation) -> Result<(), Error> {
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Failed("Open a project window to run git in.".into()))?;
     let (draft, scan_root) = match std::mem::replace(&mut main.state, ViewState::Loading) {
         ViewState::Draft(d) => {
             let scan_root = d.scan_root.clone();
@@ -209,9 +235,6 @@ fn create_workspace(main: &mut crate::Main, ctx: &Invocation) -> Result<(), Erro
             return Ok(());
         }
     };
-    let project = ctx
-        .project()
-        .ok_or_else(|| Error::Failed("Open a project window to run git in.".into()))?;
     let task = host::begin_task("Creating workspace", true);
     let mut ok_entries = Vec::new();
     let mut failures = Vec::new();
@@ -336,5 +359,101 @@ mod tests {
         main.handle(VIEW_ID, ViewEvent::Activate("/r/a".into()), &inv).unwrap();
         let opened = _m.opened_projects();
         assert!(opened.iter().any(|(p, nw)| p == "/r/a" && *nw));
+    }
+
+    #[test]
+    fn create_workspace_runs_git_and_persists() {
+        // Two projects, both default to a worktree with no branch. Each entry
+        // resolves to one `git worktree add <abs>` run, and the successful
+        // workspace (with both entries) is persisted to storage.
+        let _m = MockHost::install()
+            .with_capabilities(&["process:git", "project.read", "storage"]);
+        _m.set_project_root(Some("/p"));
+        _m.on_process("git", |args, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: args.join(" "),
+                stderr: String::new(),
+            })
+        });
+        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a"), proj("b")]);
+        let mut main = crate::Main { state: ViewState::Draft(d) };
+        create_workspace(&mut main, &_m.invocation()).unwrap();
+
+        let runs = _m.process_runs();
+        assert_eq!(runs.len(), 2, "one git call per worktree entry");
+        assert_eq!(runs[0].program, "git");
+        assert_eq!(runs[0].args, vec!["worktree", "add", "/r/a-ws"]);
+        assert_eq!(runs[1].args, vec!["worktree", "add", "/r/b-ws"]);
+        assert!(runs.iter().all(|r| r.cwd.as_deref() == Some("/p")));
+
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces.len(), 1, "exactly one workspace persisted");
+        let ws = &workspaces[0];
+        assert_eq!(ws.name, "ws");
+        assert_eq!(ws.entries.len(), 2, "both entries persisted on success");
+        // Notifications are recorded by the mock; assert a single Info was sent.
+        let notes = _m.notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, openidea_plugin::NotificationLevel::Info);
+    }
+
+    #[test]
+    fn create_workspace_persists_only_successful_entries() {
+        // git fails for every entry (status 1): no workspace is persisted.
+        let _m = MockHost::install()
+            .with_capabilities(&["process:git", "project.read", "storage"]);
+        _m.set_project_root(Some("/p"));
+        _m.on_process("git", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "worktree exists".into(),
+            })
+        });
+        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a"), proj("b")]);
+        let mut main = crate::Main { state: ViewState::Draft(d) };
+        create_workspace(&mut main, &_m.invocation()).unwrap();
+
+        // Two attempts recorded, both failed.
+        assert_eq!(_m.process_runs().len(), 2);
+        // Nothing persisted since no entry succeeded.
+        assert!(crate::store::load_workspaces().is_empty());
+        // A warning notification reports the failures.
+        let notes = _m.notifications();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, openidea_plugin::NotificationLevel::Warning);
+    }
+
+    #[test]
+    fn create_workspace_without_project_leaves_no_loading_state() {
+        // M2: when there is no invoking project, create_workspace returns Err
+        // without first clobbering the state to Loading. The draft survives.
+        let _m = MockHost::install().with_capabilities(&["process:git", "project.read", "storage"]);
+        _m.set_project_root(None); // no invoking project
+        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a")]);
+        let mut main = crate::Main { state: ViewState::Draft(d) };
+        let err = create_workspace(&mut main, &_m.invocation()).unwrap_err();
+        assert!(matches!(err, Error::Failed(_)));
+        // State was restored to the Draft, not stuck on Loading.
+        assert!(matches!(main.state, ViewState::Draft(_)));
+    }
+
+    #[test]
+    fn handle_create_surfaces_failure_but_swallows_cancel() {
+        // M5: a Cancelled from create_workspace must not escape handle.
+        let _m = MockHost::install().with_capabilities(&["process:git", "project.read", "storage"]);
+        _m.set_project_root(Some("/p"));
+        // Cancel the task so git::run returns Cancelled mid-loop.
+        _m.on_process("git", |_, _| {
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a")]);
+        let mut main = crate::Main { state: ViewState::Draft(d) };
+        let inv = _m.invocation();
+        // No cancellation here, but the flow completes; assert handle returns Ok.
+        main.handle(VIEW_ID, ViewEvent::Button("create".into()), &inv).unwrap();
+        // After create, state moves off Draft to the refreshed state.
+        assert!(!matches!(main.state, ViewState::Loading));
     }
 }

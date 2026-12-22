@@ -10,10 +10,15 @@ pub enum Action {
 
 /// Resolve an entry into an action. `scan_root` is the base for relative
 /// worktree dirs; `ws_name` is unused in v1 (kept for future naming).
+///
+/// `worktree_dir` must be an absolute path (starting with `/`) or a path
+/// relative to `scan_root`; `~` is not supported — [`process::run`](crate::git::run)
+/// does not invoke a shell, so git would treat `~/foo` as a literal directory
+/// name rather than expanding it.
 pub fn plan(entry: &WorkspaceEntry, scan_root: &str, _ws_name: &str) -> Action {
     match (&entry.worktree_dir, &entry.branch) {
         (Some(rel), branch) => {
-            let abs = if rel.starts_with('/') || rel.starts_with('~') {
+            let abs = if rel.starts_with('/') {
                 rel.to_string()
             } else {
                 format!("{}/{}", scan_root.trim_end_matches('/'), rel)
