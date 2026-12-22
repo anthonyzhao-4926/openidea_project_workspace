@@ -1,3 +1,6 @@
+mod model;
+mod store;
+
 use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
 
 #[derive(Default)]
