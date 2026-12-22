@@ -1,3 +1,4 @@
+mod git;
 mod model;
 mod scanner;
 mod settings;
