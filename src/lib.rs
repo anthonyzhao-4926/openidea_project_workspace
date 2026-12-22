@@ -1,4 +1,5 @@
 mod model;
+mod scanner;
 mod settings;
 mod store;
 
