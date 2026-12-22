@@ -62,7 +62,9 @@ fn render_projects(items: &[Project], failures: &[String]) -> View {
 }
 
 fn render_message(text: &str) -> View {
-    View::message(text).button(Button::new("configure", "Configure Root").icon("settings"))
+    View::message(text)
+        .button(Button::new("refresh", "Refresh").icon("refresh"))
+        .button(Button::new("configure", "Configure Root").icon("settings"))
 }
 
 fn render_draft(d: &WorkspaceDraft) -> View {
@@ -344,6 +346,23 @@ mod tests {
     fn refresh_state_message_when_no_root() {
         let _m = MockHost::install(); // no setting set
         assert!(matches!(refresh_state(), ViewState::Message(_)));
+    }
+
+    #[test]
+    fn refresh_from_message_picks_up_newly_configured_root() {
+        // First render: no root configured → Message with a Refresh button.
+        // The user configures a path in Settings; clicking Refresh (handle's
+        // Button "refresh") must rescan and move to Projects.
+        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
+        let inv = _m.invocation();
+        let mut main = crate::Main::default();
+        main.render(VIEW_ID, None, &inv).unwrap();
+        assert!(matches!(main.state, ViewState::Message(_)));
+        // Now a root is configured and a project exists on disk.
+        _m.set_setting("projectsRoots", r#"["/r"]"#);
+        _m.add_external_file("/r/a/.keep", "");
+        main.handle(VIEW_ID, ViewEvent::Button("refresh".into()), &inv).unwrap();
+        assert!(matches!(main.state, ViewState::Projects { .. }));
     }
 
     #[test]
