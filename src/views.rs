@@ -1,0 +1,340 @@
+use crate::model::{DraftRow, Project, WorkspaceDraft};
+use crate::{scanner, settings, store};
+use openidea_plugin::views::{Body, Button, ListItem, Table, View, ViewEvent, Viewport, Views};
+use openidea_plugin::{Error, Invocation, host};
+
+#[derive(Clone, Debug)]
+pub enum ViewState {
+    Loading,
+    /// A plain message, shown with a `configure` button so the user can open
+    /// Settings when no root is set or a scan failed.
+    Message(String),
+    /// The scanned project list and the currently selected key.
+    Projects { items: Vec<Project>, selected: Option<String> },
+    /// The in-memory workspace table being edited.
+    Draft(WorkspaceDraft),
+}
+
+const VIEW_ID: &str = "projects";
+
+const COLUMNS: &[&str] = &["Project", "Worktree", "Worktree dir", "Branch", "New branch"];
+
+/// Command entry called by [`Plugin::run_command`](openidea_plugin::Plugin::run_command).
+///
+/// Commands are the plugin's menu/keyboard shortcuts; for a view-driven plugin
+/// most user actions arrive as view events (see [`Views::handle`]). The
+/// commands here only force a view refresh so the next `render` rescans.
+pub fn handle_command(_main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Result<Option<String>, Error> {
+    match id {
+        "refresh" | "configure-root" | "create-workspace" => {
+            host::refresh_view(VIEW_ID);
+            Ok(None)
+        }
+        _ => Err(Error::NotFound(format!("command {id}"))),
+    }
+}
+
+fn render_projects(items: &[Project]) -> View {
+    let list: Vec<ListItem> = items
+        .iter()
+        .map(|p| ListItem::new(&p.path, &p.name).detail(&p.path))
+        .collect();
+    View::new(Body::List(list))
+        .button(Button::new("refresh", "Refresh").icon("refresh"))
+        .button(Button::new("new-workspace", "New Workspace").icon("plus"))
+}
+
+fn render_message(text: &str) -> View {
+    View::message(text).button(Button::new("configure", "Configure Root").icon("settings"))
+}
+
+fn render_draft(d: &WorkspaceDraft) -> View {
+    let rows: Vec<Vec<String>> = d.rows.iter().map(row_cells).collect();
+    let table = Table {
+        columns: COLUMNS.iter().map(|s| s.to_string()).collect(),
+        total_rows: rows.len() as u32,
+        first_row: 0,
+        rows,
+        editable: true,
+    };
+    View::new(Body::Table(table))
+        .button(Button::new("batch-branch", "Batch Branch").icon("edit"))
+        .button(Button::new("create", "Create").icon("checkmark"))
+        .button(Button::new("cancel", "Cancel"))
+        .status(&format!("Workspace: {}", d.name))
+}
+
+fn row_cells(r: &DraftRow) -> Vec<String> {
+    vec![
+        r.project.name.clone(),
+        bool_str(r.worktree),
+        r.worktree_dir.clone(),
+        r.branch.clone(),
+        bool_str(r.create_branch),
+    ]
+}
+
+fn bool_str(b: bool) -> String {
+    if b { "true".into() } else { "false".into() }
+}
+
+impl Views for crate::Main {
+    fn render(&mut self, _view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
+        // On the first render after `Loading`, attempt to scan.
+        if matches!(self.state, ViewState::Loading) {
+            self.state = refresh_state();
+        }
+        Ok(match &self.state {
+            ViewState::Loading => View::message("Loading…"),
+            ViewState::Message(t) => render_message(t),
+            ViewState::Projects { items, .. } => render_projects(items),
+            ViewState::Draft(d) => render_draft(d),
+        })
+    }
+
+    fn handle(&mut self, _view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        match event {
+            ViewEvent::Button(id) => match id.as_str() {
+                "refresh" => self.state = refresh_state(),
+                "configure" => {
+                    let _ = host::open_settings(None);
+                }
+                "new-workspace" => start_draft(self)?,
+                "batch-branch" => batch_branch(self)?,
+                "create" => create_workspace(self, ctx)?,
+                "cancel" => self.state = refresh_state(),
+                _ => {}
+            },
+            ViewEvent::Activate(key) => {
+                if let ViewState::Projects { items, .. } = &self.state {
+                    if let Some(p) = items.iter().find(|p| p.path == key) {
+                        host::open_project(&p.path, true)?;
+                    }
+                }
+            }
+            ViewEvent::Select(key) => {
+                if let ViewState::Projects { selected, .. } = &mut self.state {
+                    *selected = Some(key);
+                }
+            }
+            ViewEvent::Cell { row, column, value } => apply_cell(self, row, column, value),
+            _ => {}
+        }
+        host::refresh_view(VIEW_ID);
+        Ok(())
+    }
+}
+
+/// Re-scan from the configured root, returning the next view state.
+fn refresh_state() -> ViewState {
+    match settings::projects_root() {
+        None => ViewState::Message("Configure a projects root path in Settings.".into()),
+        Some(root) => match scanner::scan_projects(&root) {
+            Ok(items) if items.is_empty() => {
+                ViewState::Message("No projects found under the configured root.".into())
+            }
+            Ok(items) => ViewState::Projects { items, selected: None },
+            Err(Error::Denied(cap)) => ViewState::Message(format!(
+                "Access denied ({cap}). Grant fs.read for the path in Settings › Plugins › Permissions."
+            )),
+            Err(e) => ViewState::Message(format!("Scan failed: {e}")),
+        },
+    }
+}
+
+/// Edit one cell of the draft table in place.
+fn apply_cell(main: &mut crate::Main, row: u32, column: u32, value: String) {
+    if let ViewState::Draft(d) = &mut main.state {
+        if let Some(r) = d.rows.get_mut(row as usize) {
+            match column {
+                0 => {} // project name is read-only
+                1 => r.worktree = value == "true",
+                2 => r.worktree_dir = value,
+                3 => r.branch = value,
+                4 => r.create_branch = value == "true",
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Begin a workspace draft: pick projects and a name, then show the table.
+fn start_draft(main: &mut crate::Main) -> Result<(), Error> {
+    let root = settings::projects_root().ok_or_else(|| Error::Failed("Configure a projects root first.".into()))?;
+    let items = scanner::scan_projects(&root)?;
+    if items.is_empty() {
+        return Err(Error::Failed("No projects to select.".into()));
+    }
+    let pick_items: Vec<openidea_plugin::PickItem> = items
+        .iter()
+        .map(|p| openidea_plugin::PickItem {
+            key: p.path.clone(),
+            label: p.name.clone(),
+            description: Some(p.path.clone()),
+        })
+        .collect();
+    let chosen = host::pick_many("Select projects for the workspace", &pick_items)?.ok_or(Error::Cancelled)?;
+    let name = host::input("Workspace name", Some("workspace"))?.ok_or(Error::Cancelled)?;
+    let selected: Vec<Project> = items.into_iter().filter(|p| chosen.contains(&p.path)).collect();
+    let draft = WorkspaceDraft::from_projects(&name, &root, &selected);
+    main.state = ViewState::Draft(draft);
+    Ok(())
+}
+
+/// Prompt for one branch and apply it (with creation) to every draft row.
+fn batch_branch(main: &mut crate::Main) -> Result<(), Error> {
+    if let ViewState::Draft(d) = &mut main.state {
+        let branch = host::input("Branch for all projects", Some("feat/workspace"))?.ok_or(Error::Cancelled)?;
+        d.set_batch_branch(&branch);
+    }
+    Ok(())
+}
+
+/// Run git for each draft row, persist the successful workspace, and notify.
+///
+/// v1 limitation: git runs in the invoking window's project (`ctx.project()`).
+/// `git worktree add <abs>` targets an absolute path, so worktree creation is
+/// correct regardless of cwd; but `worktree_dir=None` entries (a pure
+/// `checkout`) operate on the invoking project's repo, so the user should pick
+/// such entries only for projects that share that repo. A later version can
+/// switch cwd per entry.
+fn create_workspace(main: &mut crate::Main, ctx: &Invocation) -> Result<(), Error> {
+    let (draft, scan_root) = match std::mem::replace(&mut main.state, ViewState::Loading) {
+        ViewState::Draft(d) => {
+            let scan_root = d.scan_root.clone();
+            (d, scan_root)
+        }
+        other => {
+            main.state = other;
+            return Ok(());
+        }
+    };
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Failed("Open a project window to run git in.".into()))?;
+    let task = host::begin_task("Creating workspace", true);
+    let mut ok_entries = Vec::new();
+    let mut failures = Vec::new();
+    let total = draft.rows.len() as u32;
+    for (i, row) in draft.rows.iter().enumerate() {
+        if task.is_cancelled() {
+            break;
+        }
+        task.report(i as u32, Some(total), Some(&row.project.name));
+        let entry = row.to_entry();
+        let action = crate::git::plan(&entry, &scan_root, &draft.name);
+        match crate::git::run(&action, &project, &task) {
+            Ok(()) => ok_entries.push(entry),
+            Err(Error::Cancelled) => break,
+            Err(e) => failures.push((row.project.name.clone(), e.to_string())),
+        }
+    }
+    persist_and_notify(&draft, ok_entries, failures);
+    main.state = refresh_state();
+    Ok(())
+}
+
+fn persist_and_notify(
+    draft: &WorkspaceDraft,
+    ok_entries: Vec<crate::model::WorkspaceEntry>,
+    failures: Vec<(String, String)>,
+) {
+    if !ok_entries.is_empty() {
+        let ws = crate::model::Workspace {
+            name: draft.name.clone(),
+            created_at: 0,
+            entries: ok_entries,
+        };
+        let mut all = store::load_workspaces();
+        all.push(ws);
+        let _ = store::save_workspaces(&all);
+    }
+    let body = if failures.is_empty() {
+        format!("Workspace '{}' created.", draft.name)
+    } else {
+        format!(
+            "Workspace '{}' created with {} failure(s):\n{}",
+            draft.name,
+            failures.len(),
+            failures
+                .iter()
+                .map(|(n, e)| format!("• {n}: {e}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    let level = if failures.is_empty() {
+        openidea_plugin::NotificationLevel::Info
+    } else {
+        openidea_plugin::NotificationLevel::Warning
+    };
+    host::notify(level, "Project Manager", &body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::WorkspaceDraft;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::views::ViewEvent;
+
+    fn proj(n: &str) -> Project {
+        Project { path: format!("/r/{}", n), name: n.into() }
+    }
+
+    #[test]
+    fn cell_edit_toggles_worktree_and_branch() {
+        let _m = MockHost::install();
+        let d = WorkspaceDraft::from_projects("ws", "/r", &[proj("a")]);
+        let mut main = crate::Main { state: ViewState::Draft(d) };
+        apply_cell(&mut main, 0, 1, "false".into());
+        apply_cell(&mut main, 0, 3, "feat/z".into());
+        apply_cell(&mut main, 0, 4, "true".into());
+        if let ViewState::Draft(d) = &main.state {
+            assert!(!d.rows[0].worktree);
+            assert_eq!(d.rows[0].branch, "feat/z");
+            assert!(d.rows[0].create_branch);
+        } else {
+            panic!("still draft");
+        }
+    }
+
+    #[test]
+    fn refresh_state_message_when_no_root() {
+        let _m = MockHost::install(); // no setting set
+        assert!(matches!(refresh_state(), ViewState::Message(_)));
+    }
+
+    #[test]
+    fn refresh_state_projects_when_scanned() {
+        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
+        _m.set_setting("projectsRoot", "\"/r\"");
+        _m.add_external_file("/r/a/.keep", "");
+        _m.add_external_file("/r/b/.keep", "");
+        let ViewState::Projects { items, .. } = refresh_state() else {
+            panic!()
+        };
+        assert_eq!(
+            items.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn activate_opens_project_in_new_window() {
+        // Keep one mock handle across the whole test: `MockHost::install()`
+        // resets the thread-local state, so calling it again would drop the
+        // `opened_projects` record we are asserting on.
+        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
+        _m.set_setting("projectsRoot", "\"/r\"");
+        _m.add_external_file("/r/a/.keep", "");
+        let mut main = crate::Main::default();
+        main.state = refresh_state();
+        let inv = _m.invocation();
+        // render first to be in a consistent state
+        main.render(VIEW_ID, None, &inv).unwrap();
+        main.handle(VIEW_ID, ViewEvent::Activate("/r/a".into()), &inv).unwrap();
+        let opened = _m.opened_projects();
+        assert!(opened.iter().any(|(p, nw)| p == "/r/a" && *nw));
+    }
+}

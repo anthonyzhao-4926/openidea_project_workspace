@@ -3,21 +3,24 @@ mod model;
 mod scanner;
 mod settings;
 mod store;
+mod views;
 
-use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
+use openidea_plugin::{Invocation, Plugin, register_plugin};
 
-#[derive(Default)]
-pub struct Main;
+pub struct Main {
+    pub state: views::ViewState,
+}
 
-impl Plugin for Main {
-    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        match id {
-            "configure-root" => {
-                Err(Error::Failed("Open Settings and set Projects root path.".into()))
-            }
-            _ => Err(Error::NotFound(format!("command {id}"))),
-        }
+impl Default for Main {
+    fn default() -> Self {
+        Self { state: views::ViewState::Loading }
     }
 }
 
-register_plugin!(Main);
+impl Plugin for Main {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, openidea_plugin::Error> {
+        views::handle_command(self, id, ctx)
+    }
+}
+
+register_plugin!(Main, views);

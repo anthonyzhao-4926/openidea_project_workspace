@@ -1,5 +1,5 @@
-use crate::model::{Workspace, WorkspaceEntry};
-use openidea_plugin::{Error, host, mock::MockHost};
+use crate::model::Workspace;
+use openidea_plugin::{Error, host};
 
 const KEY: &str = "workspaces";
 
@@ -18,6 +18,8 @@ pub fn save_workspaces(workspaces: &[Workspace]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::WorkspaceEntry;
+    use openidea_plugin::mock::MockHost;
 
     fn sample() -> Workspace {
         Workspace {
