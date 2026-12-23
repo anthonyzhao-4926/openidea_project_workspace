@@ -6,8 +6,7 @@ use openidea_plugin::{Error, Invocation, host};
 #[derive(Clone, Debug)]
 pub enum ViewState {
     Loading,
-    /// A plain message, shown with a `configure` button so the user can open
-    /// Settings when no root is set or a scan failed.
+    /// A plain message, shown with Refresh / Add Project buttons.
     Message(String),
     /// The scanned project list and the currently selected key, plus any
     /// per-root scan failures (shown as the view's status line).
@@ -24,15 +23,15 @@ const COLUMNS: &[&str] = &["Project", "Worktree", "Worktree dir", "Branch", "New
 ///
 /// Commands are the plugin's menu/keyboard shortcuts; for a view-driven plugin
 /// most user actions arrive as view events (see [`Views::handle`]).
-/// `refresh` and `configure-root` only force a view refresh so the next
-/// `render` rescans. `create-workspace` drives the draft flow directly: like a
-/// view button it may open dialogs (`pick_many`/`input`), which the SDK permits
-/// in a command context.
+/// `refresh` only forces a view refresh so the next `render` rescans.
+/// `create-workspace` drives the draft flow directly: like a view button it may
+/// open dialogs (`pick_many`/`input`), which the SDK permits in a command
+/// context.
 pub fn handle_command(main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Result<Option<String>, Error> {
     match id {
         // Reset to Loading so the next render rescans; a plain refresh_view
         // would just redraw the stale state.
-        "refresh" | "configure-root" => {
+        "refresh" => {
             main.state = ViewState::Loading;
             host::refresh_view(VIEW_ID);
             Ok(None)
@@ -65,7 +64,6 @@ fn render_projects(items: &[Project], failures: &[String]) -> View {
 fn render_message(text: &str) -> View {
     View::message(text)
         .button(Button::new("refresh", "Refresh").icon("refresh"))
-        .button(Button::new("configure", "Configure Root").icon("settings"))
         .button(Button::new("add-project", "Add Project").icon("add"))
 }
 
@@ -121,10 +119,6 @@ impl Views for crate::Main {
                         self.state = refresh_state();
                         Ok(())
                     }
-                    "configure" => {
-                        let _ = host::open_settings(None);
-                        Ok(())
-                    }
                     "new-workspace" => start_draft(self),
                     "add-project" => add_project(self),
                     "batch-branch" => batch_branch(self),
@@ -162,15 +156,16 @@ impl Views for crate::Main {
     }
 }
 
-/// Re-scan from the configured roots and merge in manually-added projects.
+/// Re-scan the fixed `~/code_project` root and merge in manually-added projects.
 ///
-/// All roots are scanned; one failing root (denied grant, missing directory)
-/// doesn't hide the others' projects — its error is appended to the status.
-/// Manually-added projects (any path, added via Add Project) are merged in,
-/// deduplicated by path against the scanned set. The merged list is sorted by
-/// project name.
+/// The scan root is fixed (declared as `fs.read:~/code_project` in the
+/// manifest) — there is no user-configurable scan path, because the platform
+/// does not grant arbitrary `fs.read` paths at runtime. A failing scan (denied
+/// grant, missing directory) is surfaced in the status line. Manually-added
+/// projects (any path, added via Add Project) are merged in, deduplicated by
+/// path against the scanned set. The merged list is sorted by project name.
 fn refresh_state() -> ViewState {
-    let roots = settings::projects_roots();
+    let roots = vec![settings::scan_root()];
     let (mut items, failures) = scanner::scan_all(&roots);
     let mut seen: std::collections::HashSet<String> = items.iter().map(|p| p.path.clone()).collect();
     for p in manual::manual_projects() {
@@ -179,12 +174,9 @@ fn refresh_state() -> ViewState {
         }
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
-    let no_roots = roots.is_empty();
     if items.is_empty() {
-        let msg = if no_roots && failures.is_empty() {
-            "No projects yet. Add one with the Add Project button, or configure a scan root in Settings (e.g. the absolute path of your code folder).".into()
-        } else if failures.is_empty() {
-            "No projects found under the configured roots.".into()
+        let msg = if failures.is_empty() {
+            "No projects yet. Add one with the Add Project button, or place a folder under ~/code_project.".into()
         } else {
             format!("No projects scanned.\n{}", failures.join("\n"))
         };
@@ -212,7 +204,7 @@ fn apply_cell(main: &mut crate::Main, row: u32, column: u32, value: String) {
 
 /// Begin a workspace draft: pick projects and a name, then show the table.
 fn start_draft(main: &mut crate::Main) -> Result<(), Error> {
-    let roots = settings::projects_roots();
+    let roots = vec![settings::scan_root()];
     let (mut items, failed) = scanner::scan_all(&roots);
     let mut seen: std::collections::HashSet<String> = items.iter().map(|p| p.path.clone()).collect();
     for p in manual::manual_projects() {
@@ -370,34 +362,36 @@ mod tests {
     }
 
     #[test]
-    fn refresh_state_message_when_no_root() {
-        let _m = MockHost::install(); // no setting set
+    fn refresh_state_message_when_nothing_found() {
+        // Neither the fixed scan root nor any manual project yields anything:
+        // an empty-state message with Refresh / Add Project buttons.
+        let _m = MockHost::install().with_capabilities(&["storage"]);
         assert!(matches!(refresh_state(), ViewState::Message(_)));
     }
 
     #[test]
-    fn refresh_from_message_picks_up_newly_configured_root() {
-        // First render: no root configured → Message with a Refresh button.
-        // The user configures a path in Settings; clicking Refresh (handle's
-        // Button "refresh") must rescan and move to Projects.
-        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
+    fn refresh_from_empty_picks_up_new_scanned_folder() {
+        // First render: scan root denied/empty → Message. A folder then appears
+        // under the fixed scan root; clicking Refresh (handle's Button
+        // "refresh") must rescan and move to Projects.
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
         let inv = _m.invocation();
         let mut main = crate::Main::default();
         main.render(VIEW_ID, None, &inv).unwrap();
         assert!(matches!(main.state, ViewState::Message(_)));
-        // Now a root is configured and a project exists on disk.
-        _m.set_setting("projectsRoots", r#"["/r"]"#);
-        _m.add_external_file("/r/a/.keep", "");
+        // Now a project folder exists on disk under the fixed root.
+        _m.add_external_file(&format!("{}/a/.keep", settings::scan_root()), "");
         main.handle(VIEW_ID, ViewEvent::Button("refresh".into()), &inv).unwrap();
         assert!(matches!(main.state, ViewState::Projects { .. }));
     }
 
     #[test]
     fn refresh_state_projects_when_scanned() {
-        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
-        _m.set_setting("projectsRoots", r#"["/r"]"#);
-        _m.add_external_file("/r/a/.keep", "");
-        _m.add_external_file("/r/b/.keep", "");
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
+        _m.add_external_file(&format!("{}/a/.keep", settings::scan_root()), "");
+        _m.add_external_file(&format!("{}/b/.keep", settings::scan_root()), "");
         let ViewState::Projects { items, failures, .. } = refresh_state() else {
             panic!()
         };
@@ -409,32 +403,31 @@ mod tests {
     }
 
     #[test]
-    fn refresh_state_merges_multiple_roots_and_reports_failure() {
-        // Two roots: /ok scans a project, /bad has no grant and fails.
-        let _m = MockHost::install().with_capabilities(&["fs.read:/ok", "storage"]);
-        _m.set_setting("projectsRoots", r#"["/ok", "/bad"]"#);
-        _m.add_external_file("/ok/x/.keep", "");
+    fn refresh_state_reports_denied_scan_root() {
+        // No fs.read grant covering the fixed root: the scan fails and the
+        // failure is surfaced (a manual project still makes the state Projects).
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        crate::manual::add_manual_project("/opt/only-manual").unwrap();
         let ViewState::Projects { items, failures, .. } = refresh_state() else {
             panic!()
         };
-        assert_eq!(items.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), vec!["x"]);
+        assert_eq!(items.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), vec!["only-manual"]);
         assert_eq!(failures.len(), 1);
-        assert!(failures[0].starts_with("/bad"));
     }
 
     #[test]
-    fn refresh_rescans_after_setting_change() {
+    fn refresh_rescans_after_new_folder_appears() {
         // Resetting to Loading (what the refresh command does) makes the next
         // render rescan — a stale list picks up newly added folders.
-        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
-        _m.set_setting("projectsRoots", r#"["/r"]"#);
-        _m.add_external_file("/r/a/.keep", "");
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
+        _m.add_external_file(&format!("{}/a/.keep", settings::scan_root()), "");
         let inv = _m.invocation();
         let mut main = crate::Main::default();
         main.render(VIEW_ID, None, &inv).unwrap();
         assert!(matches!(main.state, ViewState::Projects { .. }));
         // A new folder appears on disk; the refresh path must pick it up.
-        _m.add_external_file("/r/b/.keep", "");
+        _m.add_external_file(&format!("{}/b/.keep", settings::scan_root()), "");
         main.state = ViewState::Loading;
         main.render(VIEW_ID, None, &inv).unwrap();
         let ViewState::Projects { items, .. } = &main.state else { panic!() };
@@ -446,17 +439,18 @@ mod tests {
         // Keep one mock handle across the whole test: `MockHost::install()`
         // resets the thread-local state, so calling it again would drop the
         // `opened_projects` record we are asserting on.
-        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
-        _m.set_setting("projectsRoots", r#"["/r"]"#);
-        _m.add_external_file("/r/a/.keep", "");
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
+        _m.add_external_file(&format!("{}/a/.keep", settings::scan_root()), "");
         let mut main = crate::Main::default();
         main.state = refresh_state();
         let inv = _m.invocation();
         // render first to be in a consistent state
         main.render(VIEW_ID, None, &inv).unwrap();
-        main.handle(VIEW_ID, ViewEvent::Activate("/r/a".into()), &inv).unwrap();
+        let scanned_path = format!("{}/a", settings::scan_root());
+        main.handle(VIEW_ID, ViewEvent::Activate(scanned_path.clone()), &inv).unwrap();
         let opened = _m.opened_projects();
-        assert!(opened.iter().any(|(p, nw)| p == "/r/a" && *nw));
+        assert!(opened.iter().any(|(p, nw)| *p == scanned_path && *nw));
     }
 
     #[test]
@@ -560,17 +554,19 @@ mod tests {
 
     #[test]
     fn refresh_state_merges_manual_with_scanned_deduped() {
-        let _m = MockHost::install().with_capabilities(&["fs.read:/r", "storage"]);
-        _m.set_setting("projectsRoots", r#"["/r"]"#);
-        _m.add_external_file("/r/a/.keep", "");
-        // A manual project that's also under /r shouldn't duplicate; a unique one merges.
-        crate::manual::add_manual_project("/r/a").unwrap(); // dup of scanned /r/a
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
+        _m.add_external_file(&format!("{}/a/.keep", settings::scan_root()), "");
+        // A manual project that's also under the scan root shouldn't duplicate;
+        // a unique one merges.
+        let scanned = format!("{}/a", settings::scan_root());
+        crate::manual::add_manual_project(&scanned).unwrap(); // dup of scanned
         crate::manual::add_manual_project("/opt/other").unwrap(); // unique, not fs.read-granted
         let ViewState::Projects { items, .. } = refresh_state() else { panic!() };
         let paths: Vec<_> = items.iter().map(|p| p.path.clone()).collect();
-        assert!(paths.contains(&"/r/a".to_string()));
+        assert!(paths.contains(&scanned));
         assert!(paths.contains(&"/opt/other".to_string()));
-        assert_eq!(paths.iter().filter(|p| **p == "/r/a").count(), 1, "no dup");
+        assert_eq!(paths.iter().filter(|p| **p == scanned).count(), 1, "no dup");
     }
 
     #[test]

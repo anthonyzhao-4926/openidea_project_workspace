@@ -1,30 +1,21 @@
 id = "zhaoxin.project-manager"
 name = "Project Manager"
 version = "0.1.0"
-description = "Scan folders as projects, open them in new windows, and create workspaces with git worktrees."
+description = "Manage projects: open them in new windows and create workspaces with git worktrees. Scans ~/code_project; other paths can be added via Add Project."
 engines.openidea = "^1.25"
 wasm = "dist/plugin.wasm"
 categories = ["tools"]
-activation = ["on-view:projects", "on-command:configure-root"]
+activation = ["on-view:projects", "on-command:refresh"]
 
 [capabilities]
-required = ["project.read", "process:git", "storage"]
+required = ["process:git", "storage"]
 optional = ["fs.read:~/code_project"]
-
-[[contributes.settings]]
-title = "Project Manager"
-schema = "settings/schema.json"
 
 [[contributes.views]]
 id = "projects"
 title = "Projects"
 icon = "folder"
 location = "left"
-
-[[contributes.commands]]
-id = "configure-root"
-title = "Project Manager: Configure Projects Root"
-category = "Project Manager"
 
 [[contributes.commands]]
 id = "create-workspace"
