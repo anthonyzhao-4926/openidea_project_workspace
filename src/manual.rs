@@ -48,11 +48,6 @@ pub fn add_manual_project(path: &str) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    fn proj(path: &str) -> Project {
-        let name = path.trim_end_matches('/').rsplit_once('/').map(|(_, n)| n).unwrap_or(path).to_string();
-        Project { path: path.into(), name }
-    }
-
     #[test]
     fn empty_when_unset() {
         let _m = openidea_plugin::mock::MockHost::install();
