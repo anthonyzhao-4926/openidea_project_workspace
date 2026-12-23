@@ -182,7 +182,7 @@ fn refresh_state() -> ViewState {
     let no_roots = roots.is_empty();
     if items.is_empty() {
         let msg = if no_roots && failures.is_empty() {
-            "No projects yet. Add one with the Add Project button, or configure a scan root (~/code_project) in Settings.".into()
+            "No projects yet. Add one with the Add Project button, or configure a scan root in Settings (e.g. the absolute path of your code folder).".into()
         } else if failures.is_empty() {
             "No projects found under the configured roots.".into()
         } else {
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn add_project_button_picks_and_persists() {
+    fn manual_project_persists_and_surfaces_in_refresh() {
         let _m = MockHost::install().with_capabilities(&["storage"]);
         // MockHost::pick_directory returns its configured answer; with no answer
         // configured it returns Ok(None) (dismissed) — so configure one.
@@ -584,5 +584,18 @@ mod tests {
         crate::manual::add_manual_project("/Users/x/picked").unwrap();
         let ViewState::Projects { items, .. } = refresh_state() else { panic!() };
         assert!(items.iter().any(|p| p.path == "/Users/x/picked"));
+    }
+
+    #[test]
+    fn add_project_button_scripts_pick_and_persists() {
+        // The Add Project button: pick_directory (scripted via the mock's prompt
+        // answer) → persist → refresh_state picks it up.
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        _m.answer_next_prompt(Some(&["/Users/x/picked"])); // scripted pick_directory answer
+        let inv = _m.invocation();
+        let mut main = crate::Main::default();
+        main.handle(VIEW_ID, ViewEvent::Button("add-project".into()), &inv).unwrap();
+        let ViewState::Projects { items, .. } = main.state else { panic!("expected projects after add") };
+        assert!(items.iter().any(|p| p.path == "/Users/x/picked"), "picked project listed");
     }
 }
