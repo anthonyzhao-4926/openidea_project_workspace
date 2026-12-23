@@ -9,7 +9,7 @@ activation = ["on-view:projects", "on-command:configure-root"]
 
 [capabilities]
 required = ["project.read", "process:git", "storage"]
-optional = ["fs.read:~/"]
+optional = ["fs.read:~/code_project"]
 
 [[contributes.settings]]
 title = "Project Manager"
