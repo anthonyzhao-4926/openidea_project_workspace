@@ -4,6 +4,7 @@ mod model;
 mod scanner;
 mod settings;
 mod store;
+mod ui;
 mod views;
 
 use openidea_plugin::{Invocation, Plugin, register_plugin};

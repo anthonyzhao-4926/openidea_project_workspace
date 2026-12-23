@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Project Manager UI 优化视觉稿 v4</title>
+<style>
+  :root {
+    --openidea-bg: #1e1f22;
+    --openidea-bg-elevated: #2b2d30;
+    --openidea-bg-hover: #393b40;
+    --openidea-bg-selected: #2e436e;
+    --openidea-bg-input: #1e1f22;
+    --openidea-bg-field: #1e1f22;
+    --openidea-bg-button: #2b2d30;
+    --openidea-bg-button-primary: #3574f0;
+    --openidea-bg-button-primary-hover: #2460e0;
+    --openidea-border: #3c3f44;
+    --openidea-border-button: #4a4d52;
+    --openidea-fg: #dfe1e5;
+    --openidea-fg-strong: #ffffff;
+    --openidea-fg-muted: #bcbec4;
+    --openidea-fg-faint: #7a7d81;
+    --openidea-fg-on-accent: #ffffff;
+    --openidea-fg-button-primary: #ffffff;
+    --openidea-accent: #3574f0;
+    --openidea-focus-ring: #3574f0;
+    --openidea-link: #5e98ff;
+    --openidea-success: #57965c;
+    --openidea-warning: #d6a62f;
+    --openidea-font-ui: -apple-system, "Segoe UI", system-ui, sans-serif;
+    --openidea-font-mono: "SF Mono", "JetBrains Mono", monospace;
+    --openidea-font-size: 13px;
+    --openidea-h-button: 28px;
+    --openidea-h-field: 28px;
+    --openidea-radius-control: 6px;
+    --openidea-list-row-height: 24px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--openidea-bg); color: var(--openidea-fg);
+    font-family: var(--openidea-font-ui); font-size: var(--openidea-font-size);
+    line-height: 1.45; padding: 24px;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; color: var(--openidea-fg-strong); }
+  h2 { font-size: 15px; margin: 30px 0 10px; color: var(--openidea-fg-strong);
+       border-bottom: 1px solid var(--openidea-border); padding-bottom: 6px; }
+  h3 { font-size: 13px; margin: 14px 0 8px; color: var(--openidea-fg-muted); font-weight: 600; }
+  .lead { color: var(--openidea-fg-muted); margin: 0 0 18px; max-width: 800px; }
+  .note { color: var(--openidea-fg-faint); font-size: 12px; margin-top: 8px; max-width: 400px; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px;
+          background:var(--openidea-bg-elevated); color:var(--openidea-fg-muted); border:1px solid var(--openidea-border); }
+  .pill.good { color:#7fc97f; border-color:#2e4d2e; }
+  code { background: var(--openidea-bg-input); border: 1px solid var(--openidea-border);
+         border-radius: 3px; padding: 1px 5px; font-family: var(--openidea-font-mono); font-size: 12px; }
+  .row { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }
+
+  /* 工具栏 */
+  .toolbar {
+    display: inline-flex; align-items: center; gap: 2px;
+    height: 34px; border-bottom: 1px solid var(--openidea-border);
+    padding: 0 6px; margin-bottom: 8px; min-width: 120px;
+  }
+  .tbtn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 26px; height: 26px;
+    border: none; background: transparent; color: var(--openidea-fg-muted);
+    border-radius: var(--openidea-radius-control); cursor: pointer;
+  }
+  .tbtn:hover { background: var(--openidea-bg-hover); color: var(--openidea-fg-strong); }
+  .tbtn svg { width: 16px; height: 16px; }
+  .icon-candidates { display: flex; gap: 14px; }
+  .cand { text-align: center; cursor: pointer; padding: 8px 10px; border-radius: 8px;
+          border: 1px solid var(--openidea-border); background: var(--openidea-bg-elevated); width: 110px; }
+  .cand:hover { border-color: var(--openidea-fg-muted); }
+  .cand.picked { border-color: var(--openidea-accent); outline: 1px solid var(--openidea-accent); }
+  .cand svg { width: 22px; height: 22px; color: var(--openidea-fg-strong); }
+  .cand .cn { font-size: 11px; color: var(--openidea-fg-muted); margin-top: 6px; }
+
+  /* 树形列表（侧边栏 view） */
+  .panel { width: 320px; background: var(--openidea-bg); border: 1px solid var(--openidea-border);
+           border-radius: var(--openidea-radius-control); overflow: hidden; }
+  .tree-item { display: flex; align-items: center; gap: 6px;
+               height: var(--openidea-list-row-height); padding: 0 8px; cursor: default; }
+  .tree-item:hover { background: var(--openidea-bg-hover); }
+  .chev { width: 12px; color: var(--openidea-fg-faint); flex: none; font-size: 10px; text-align: center;
+          cursor: pointer; border: none; background: transparent; padding: 0; color: var(--openidea-fg-faint); }
+  .chev:hover { color: var(--openidea-fg-strong); }
+  .tico { width: 15px; height: 15px; flex: none; display:inline-flex; align-items:center; justify-content:center; }
+  .tico svg { width: 14px; height: 14px; }
+  .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { color: var(--openidea-fg-faint); font-size: 11px; }
+  .group-h { color: var(--openidea-fg-strong); font-weight: 600; }
+  .child { padding-left: 22px; }
+  .child2 { padding-left: 42px; color: var(--openidea-fg-muted); }
+  /* 工作区下的项目子行：仅展示，不响应 hover/点击 */
+  .tree-item.child2:hover { background: transparent; }
+  .ic-folder { color: #e8c46b; }
+  .ic-ws { color: #7ea6f0; }
+  .tree-item.openable:hover .open-hint { visibility: visible; }
+  .open-hint { visibility: hidden; color: var(--openidea-fg-faint); font-size: 11px; }
+  .tree-filter { margin: 6px 8px; height: var(--openidea-h-field); position: relative; display: flex; align-items: center;
+                 background: var(--openidea-bg-input); border: 1px solid var(--openidea-border-button);
+                 border-radius: var(--openidea-radius-control); color: var(--openidea-fg);
+                 padding: 0 10px 0 30px; }
+  .tree-filter input { flex:1; background:transparent; border:none; outline:none; color:var(--openidea-fg); font: inherit; }
+  .tree-filter svg { position: absolute; left: 9px; width:14px;height:14px; color: var(--openidea-fg-faint); }
+  .tree-empty { color: var(--openidea-fg-faint); font-size: 12px; padding: 14px 10px; text-align: center; }
+
+  /* 弹窗 */
+  .dialog-wrap { display: flex; }
+  .dialog { width: 920px; background: var(--openidea-bg-elevated); border: 1px solid var(--openidea-border);
+            border-radius: 10px; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,.5); }
+  .titlebar { display: flex; align-items: center; justify-content: space-between;
+              padding: 10px 14px; border-bottom: 1px solid var(--openidea-border); background: var(--openidea-bg); }
+  .titlebar .t { font-weight: 600; color: var(--openidea-fg-strong); }
+  .titlebar .x { color: var(--openidea-fg-muted); cursor: pointer; border: none; background: transparent;
+                 font-size: 15px; padding: 2px 7px; border-radius: 4px; }
+  .titlebar .x:hover { background: var(--openidea-bg-hover); color: var(--openidea-fg-strong); }
+  .name-row { display: flex; align-items: center; gap: 10px; padding: 12px 14px 4px; }
+  .name-row .lbl2 { color: var(--openidea-fg-muted); white-space: nowrap; }
+  .name-row input {
+    height: var(--openidea-h-field); flex: 1; max-width: 320px;
+    background: var(--openidea-bg-input); border: 1px solid var(--openidea-border-button);
+    border-radius: var(--openidea-radius-control); color: var(--openidea-fg);
+    padding: 0 10px; font: inherit; outline: none;
+  }
+  .name-row input:focus { border-color: var(--openidea-focus-ring); }
+  .name-row .hint { color: var(--openidea-fg-faint); font-size: 12px; }
+  .dbody { display: flex; height: 400px; margin-top: 8px; }
+  .pane { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+  .pane + .pane { border-left: 1px solid var(--openidea-border); }
+  .ph { display:flex; align-items:center; gap:8px; padding: 8px 12px; color: var(--openidea-fg-muted);
+        font-weight: 600; border-bottom: 1px solid var(--openidea-border); }
+  .ph .count { margin-left: auto; color: var(--openidea-fg-faint); font-weight: 400; }
+  .search { margin: 8px 10px 4px; height: var(--openidea-h-field);
+            background: var(--openidea-bg-input); border: 1px solid var(--openidea-border-button);
+            border-radius: var(--openidea-radius-control); color: var(--openidea-fg);
+            padding: 0 10px 0 30px; font: inherit; display: flex; align-items: center; position: relative; }
+  .search input { flex:1; background:transparent; border:none; outline:none; color:var(--openidea-fg); font: inherit; }
+  .search svg { position: absolute; left: 9px; width:14px;height:14px; color: var(--openidea-fg-faint); }
+  .plist { flex: 1; overflow-y: auto; padding: 4px 6px 8px; }
+  .pitem { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px;
+           border-radius: var(--openidea-radius-control); cursor: pointer; color: var(--openidea-fg); }
+  .pitem:hover { background: var(--openidea-bg-hover); }
+  /* 勾选框：点击整行立即迁移到右栏 */
+  .pitem .chk { width: 15px; height: 15px; border: 1.5px solid var(--openidea-fg-faint); border-radius: 3px;
+                flex: none; display:inline-flex; align-items:center; justify-content:center; color: transparent; }
+  .pitem:hover .chk { border-color: var(--openidea-accent); color: var(--openidea-accent); }
+  .pitem .nm { flex: 1; }
+  /* 右栏批量分支区 */
+  .batch { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+           border-bottom: 1px solid var(--openidea-border); background: var(--openidea-bg); }
+  .batch input { height: var(--openidea-h-field); flex: 1; background: var(--openidea-bg-input);
+                 border: 1px solid var(--openidea-border-button); border-radius: var(--openidea-radius-control);
+                 color: var(--openidea-fg); padding: 0 9px; font: inherit; outline: none; }
+  .batch input:focus { border-color: var(--openidea-focus-ring); }
+  .batch .btn { flex: none; }
+  /* 右栏行：项目 + 模式开关(分支图) + 宽分支输入框 + 移除 */
+  .ritem { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px 0 10px;
+           border-radius: var(--openidea-radius-control); cursor: default; }
+  .ritem:hover { background: var(--openidea-bg-hover); }
+  .ritem .nm { flex: none; width: 180px; min-width: 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mode { flex: none; width: 22px; height: 22px; border-radius: 4px; border: 1px solid transparent;
+          background: transparent; color: var(--openidea-fg-faint); cursor: pointer;
+          display: inline-flex; align-items: center; justify-content: center; }
+  .mode:hover { border-color: var(--openidea-border-button); background: var(--openidea-bg-button); }
+  .mode.on { color: var(--openidea-accent); }
+  .mode svg { width: 15px; height: 15px; }
+  /* 分支输入框：撑满行内剩余空间（不再固定窄宽） */
+  .ritem .branch { flex: 1; min-width: 160px; height: 24px; background: var(--openidea-bg-input);
+                   border: 1px solid var(--openidea-border-button); border-radius: 4px;
+                   color: var(--openidea-fg); padding: 0 8px; font: inherit; font-size: 12px; outline: none; }
+  .ritem .branch:disabled { opacity: .35; }
+  .ritem.off .nm, .ritem.off .tico { color: var(--openidea-fg-faint); }
+  .rm { flex: none; width: 20px; height: 20px; border: none; background: transparent; color: var(--openidea-fg-faint);
+        border-radius: 4px; cursor: pointer; display:inline-flex; align-items:center; justify-content:center; font-size: 12px; }
+  .rm:hover { background: var(--openidea-bg-hover); color: var(--openidea-fg-strong); }
+  .footer { display: flex; align-items: center; gap: 12px; padding: 12px 14px;
+            border-top: 1px solid var(--openidea-border); background: var(--openidea-bg); }
+  .actions { margin-left: auto; display: flex; gap: 8px; }
+  .btn { height: var(--openidea-h-button); padding: 0 14px; border-radius: var(--openidea-radius-control);
+         border: 1px solid var(--openidea-border-button); background: var(--openidea-bg-button);
+         color: var(--openidea-fg); cursor: pointer; font: inherit; display:inline-flex; align-items:center; gap:6px; }
+  .btn:hover { background: var(--openidea-bg-hover); }
+  .btn.primary { border-color: transparent; background: var(--openidea-bg-button-primary); color: var(--openidea-fg-button-primary); }
+  .btn.primary:hover { background: var(--openidea-bg-button-primary-hover); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .empty { color: var(--openidea-fg-faint); text-align: center; padding: 40px 10px; font-size: 12px; }
+  .legend { color: var(--openidea-fg-muted); font-size: 12px; margin: 10px 0 0; max-width: 920px; }
+
+  /* toast（模拟打开工作区） */
+  #toast { position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%);
+           background: var(--openidea-bg-elevated); border: 1px solid var(--openidea-border);
+           border-radius: 8px; padding: 10px 16px; box-shadow: 0 12px 32px rgba(0,0,0,.5);
+           color: var(--openidea-fg); font-size: 12px; display: none; max-width: 560px; z-index: 9; }
+</style>
+</head>
+<body>
+
+<h1>Project Manager UI 优化视觉稿 v4</h1>
+<p class="lead">v4 调整：①工作区节点可展开显示其项目（层叠），子项默认折叠、仅展示不打开 ②弹窗右栏分支输入框宽度可统一调整（滑杆，所有行同步）③侧边栏工作区图标改为"层叠"。其余沿用 v3：左栏勾选立刻迁移到右栏、侧边栏一个筛选框同时过滤 Workspaces/Projects、行内"是否创建新分支"开关用分支图图标。</p>
+
+<!-- ===== 1. 工具栏 ===== -->
+<h2>① 工具栏：纯图标</h2>
+<p class="lead">Refresh 保留圈圈（<code>refresh</code>）；Add Project 用标准加号（<code>plus</code>）；New Workspace 用分支图（候选 A，与"创建新分支"开关同源语义）。</p>
+
+<h3>候选图标（点击选择 New Workspace 工具栏图标）</h3>
+<div class="icon-candidates" id="cands">
+  <div class="cand" data-icon="A">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="4.5" cy="8" r="1.7"/><circle cx="11.5" cy="4" r="1.7"/><circle cx="11.5" cy="12" r="1.7"/><path d="M6.1 7.4 9.9 4.6M6.1 8.6l3.8 2.8"/></svg>
+    <div class="cn">分支图<br>(branches)</div>
+  </div>
+  <div class="cand" data-icon="B">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 5.5 6 3l4 2.5M6 3v6"/><circle cx="11.5" cy="6" r="1.6"/><circle cx="11.5" cy="12" r="1.6"/><path d="M11.5 7.6v2.8"/></svg>
+    <div class="cn">文件夹+分支<br>(worktree 语义)</div>
+  </div>
+  <div class="cand" data-icon="C">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="3" width="5" height="10" rx="1"/><rect x="9" y="3" width="5" height="10" rx="1" stroke-dasharray="2 1.6"/></svg>
+    <div class="cn">双面板<br>(split / 多项目)</div>
+  </div>
+  <div class="cand picked" data-icon="D">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M8 2 14 5.5 8 9 2 5.5z"/><path d="M2 8.5 8 12l6-3.5M2 11.5 8 15l6-3.5"/></svg>
+    <div class="cn">层叠<br>(集合 / stack)</div>
+  </div>
+</div>
+
+<h3>工具栏效果（随上面的选择实时变化）</h3>
+<div class="toolbar">
+  <button class="tbtn" title="Refresh">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>
+  </button>
+  <span style="flex:1"></span>
+  <button class="tbtn" id="wsBtn" title="New Workspace"></button>
+  <button class="tbtn" title="Add Project">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v10M3 8h10"/></svg>
+  </button>
+</div>
+<p class="note"><span class="pill good">纯图标</span> 去掉文字标签，悬停显示 tooltip。实现上按钮的 label 仍会写全名（无障碍/菜单用），界面只渲染图标。</p>
+
+<!-- ===== 2. 列表 + 工作区分组 + 共用筛选 ===== -->
+<h2>② 侧边栏列表：一个筛选框，树形层叠（Workspaces + Projects）</h2>
+<p class="lead">顶部 <b>一个筛选输入框</b> 同时模糊过滤（大小写不敏感）Workspaces 和 Projects 两个分组：工作区名命中显示整个工作区（自动展开），其下项目名命中则只显示命中的子行。Workspaces 分组下每个工作区节点用 <b>层叠图标</b>，可 <b>展开/收起</b>（点 ▸/▾）查看包含的项目——子项<b>默认折叠</b>、<b>仅展示不可点击</b>；点击工作区主体直接打开（每个项目一个窗口）。路径 detail 去掉。</p>
+
+<div class="row">
+  <div>
+    <div class="panel" style="padding: 4px 0 6px;">
+      <div class="tree-filter">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+        <input id="treeFilter" placeholder="Filter workspaces & projects…" oninput="renderTree()" />
+      </div>
+      <div id="tree"></div>
+    </div>
+    <p class="note"><span class="pill good">层叠</span> 工作区节点右侧数字 = 包含项目数；hover 出现"打开 ↗"。试一下在筛选框输入 <code>auth</code> 或 <code>golang</code>。</p>
+  </div>
+</div>
+
+<!-- ===== 3. 创建工作区弹窗 ===== -->
+<h2>③ 创建工作区：勾选即选（含每项目 worktree/分支配置）</h2>
+<p class="lead">工作区名在顶部。左栏每项带 <b>勾选框，勾选立刻出现在右栏</b>（无中间箭头步骤）；右栏每行可 ✕ 移回左栏。行内开关用 <b>分支图图标</b>：分支图＝创建 worktree 并从 <code>origin/主分支</code> 切新分支，文件夹＝直接打开原项目。分支输入框 <b>撑满行内剩余空间</b>（不再窄）。</p>
+
+<div class="dialog-wrap">
+  <div class="dialog">
+    <div class="titlebar">
+      <span class="t">Create Workspace</span>
+      <button class="x" onclick="closeDialog()">✕</button>
+    </div>
+    <div class="name-row">
+      <span class="lbl2">Workspace name</span>
+      <input id="name" value="api-workspace" oninput="sync()">
+      <span class="hint" id="nameHint">分支名占位符 &lt;project&gt;-&lt;workspace&gt;</span>
+    </div>
+    <div class="dbody">
+      <!-- 左：全部项目，勾选立刻迁移 -->
+      <div class="pane">
+        <div class="ph"><span>Available projects</span><span class="count" id="availCount">0</span></div>
+        <div class="search">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+          <input id="q" placeholder="Search projects…" oninput="render()" />
+        </div>
+        <div class="plist" id="avail"></div>
+      </div>
+
+      <!-- 右：已选 + 每行配置 -->
+      <div class="pane">
+        <div class="ph"><span>Selected for workspace</span><span class="count" id="selCount">0</span></div>
+        <div class="batch">
+          <input id="batchBranch" placeholder="新分支名（批量应用到所有项目，支持 {project} 占位）" />
+          <button class="btn" onclick="applyBatch()">应用到全部</button>
+        </div>
+        <div class="plist" id="sel"></div>
+      </div>
+    </div>
+    <div class="footer">
+      <span style="color:var(--openidea-fg-faint);font-size:12px" id="summary"></span>
+      <div class="actions">
+        <button class="btn" onclick="closeDialog()">Cancel</button>
+        <button class="btn primary" id="createBtn" onclick="create()" disabled>Create</button>
+      </div>
+    </div>
+  </div>
+</div>
+<p class="legend">
+  行内图标含义：<b>分支图</b>（当前模式）＝创建 worktree 并从 <code>origin/主分支</code> 切新分支；<b>文件夹</b>＝直接打开原项目，不动 git。点击图标切换。分支输入框在"直接打开"模式下禁用。<br>
+  批量分支名支持 <code>{project}</code> 占位符（如 <code>feat/{project}-ws</code>），应用时按项目替换。
+</p>
+
+<div id="toast"></div>
+
+<script>
+const PROJECTS = [
+  { name: "account_service",  path: "/Users/Shared/golang_project/account_service" },
+  { name: "auth_service",     path: "/Users/Shared/golang_project/auth_service" },
+  { name: "client_service",   path: "/Users/Shared/golang_project/client_service" },
+  { name: "docs-site",        path: "/Users/Shared/zhaoxin/tools/docs-site" },
+  { name: "fDS-meta",         path: "/Users/Shared/zhaoxin/code/fDS-meta" },
+  { name: "infra-tools",      path: "/Users/Shared/zhaoxin/code/infra-tools" },
+  { name: "lark-bot",         path: "/Users/Shared/zhaoxin/code/lark-bot" },
+  { name: "openidea",         path: "/Users/Shared/zhaoxin/code/openidea" },
+  { name: "openidea_project_manager", path: "/Users/Shared/zhaoxin/tools/openidea_project_manager" },
+];
+// 已保存工作区（mock 数据，用于侧边栏层叠演示）
+const WORKSPACES = [
+  { name: "api-monorepo",    projects: ["account_service", "auth_service", "client_service"] },
+  { name: "golang-services", projects: ["account_service", "auth_service", "client_service", "infra-tools", "lark-bot"] },
+];
+
+const ICO_BRANCH= '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="4.5" cy="8" r="1.7"/><circle cx="11.5" cy="4" r="1.7"/><circle cx="11.5" cy="12" r="1.7"/><path d="M6.1 7.4 9.9 4.6M6.1 8.6l3.8 2.8"/></svg>';
+const ICO_FOLDER= '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 4.5c0-.6.4-1 1-1h3l1.5 1.5H13c.6 0 1 .4 1 1V11c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z"/></svg>';
+const ICO_WS    = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 5.5 6 3l4 2.5M6 3v6"/><circle cx="11.5" cy="6" r="1.6"/><circle cx="11.5" cy="12" r="1.6"/><path d="M11.5 7.6v2.8"/></svg>';
+const ICO_SPLIT = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="3" width="5" height="10" rx="1"/><rect x="9" y="3" width="5" height="10" rx="1" stroke-dasharray="2 1.6"/></svg>';
+const ICO_STACK = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M8 2 14 5.5 8 9 2 5.5z"/><path d="M2 8.5 8 12l6-3.5M2 11.5 8 15l6-3.5"/></svg>';
+const WS_ICONS = { A: ICO_BRANCH, B: ICO_WS, C: ICO_SPLIT, D: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M8 2 14 5.5 8 9 2 5.5z"/><path d="M2 8.5 8 12l6-3.5M2 11.5 8 15l6-3.5"/></svg>' };
+let wsIcon = 'D';
+
+const state = { rows: [], wsOpen: new Set() };
+
+function wsName() { return document.getElementById('name').value.trim() || 'workspace'; }
+function q() { return document.getElementById('q').value.trim().toLowerCase(); }
+
+/* ---------- ② 侧边栏树（层叠 + 共用筛选） ---------- */
+function renderTree() {
+  const f = document.getElementById('treeFilter').value.trim().toLowerCase();
+  const fOn = f.length > 0;
+  const hit = s => s.toLowerCase().includes(f);
+  const el = document.getElementById('tree');
+
+  // Workspaces 组：名字命中→整组展开全显；仅子项目命中→展开且只显示命中的子行
+  const wsMatched = WORKSPACES
+    .map(ws => {
+      const nameHit = !fOn || hit(ws.name);
+      const kids = ws.projects.filter(p => !fOn || nameHit || hit(p));
+      if (fOn && !nameHit && kids.length === 0) return null;
+      return { ws, nameHit, kids };
+    })
+    .filter(Boolean);
+
+  // Projects 组：名字命中
+  const projMatched = PROJECTS.filter(p => !fOn || hit(p.name));
+
+  let html = '';
+  if (wsMatched.length) {
+    html += `<div class="tree-item group-h"><span class="chev" style="cursor:default">▾</span><span class="nm">Workspaces</span><span class="badge">${wsMatched.length}</span></div>`;
+    for (const { ws, kids } of wsMatched) {
+      const open = fOn ? true : state.wsOpen.has(ws.name);
+      html += `<div class="tree-item child ws openable">
+        <button class="chev" onclick="event.stopPropagation();toggleWs('${ws.name}')" title="${open ? '收起' : '展开'}">${open ? '▾' : '▸'}</button>
+        <span class="tico ic-ws">${ICO_STACK}</span>
+        <span class="nm" onclick="openWs('${ws.name}', ${ws.projects.length})">${ws.name}</span>
+        <span class="badge">${ws.projects.length}</span><span class="open-hint" onclick="openWs('${ws.name}', ${ws.projects.length})">打开 ↗</span>
+      </div>`;
+      if (open) for (const k of kids) {
+        html += `<div class="tree-item child2" title="仅展示，不可打开">
+          <span class="chev" style="cursor:default"></span>
+          <span class="tico ic-folder">${ICO_FOLDER}</span>
+          <span class="nm">${k}</span>
+        </div>`;
+      }
+    }
+  }
+  if (projMatched.length) {
+    html += `<div style="height:8px"></div>
+    <div class="tree-item group-h"><span class="chev" style="cursor:default">▾</span><span class="nm">Projects</span><span class="badge">${projMatched.length}</span></div>`;
+    for (const p of projMatched) {
+      html += `<div class="tree-item child" onclick="openProj('${p.name}')">
+        <span class="chev" style="cursor:default"></span>
+        <span class="tico ic-folder">${ICO_FOLDER}</span>
+        <span class="nm">${p.name}</span>
+      </div>`;
+    }
+  }
+  el.innerHTML = html || '<div class="tree-empty">No matches.</div>';
+}
+function toggleWs(name) {
+  state.wsOpen.has(name) ? state.wsOpen.delete(name) : state.wsOpen.add(name);
+  renderTree();
+}
+
+/* ---------- 弹窗 ---------- */
+function renderToolbar() {
+  document.getElementById('wsBtn').innerHTML = WS_ICONS[wsIcon];
+}
+function availList() {
+  const f = q();
+  return PROJECTS.filter(p => !state.rows.some(r => r.name === p.name) && (!f || p.name.toLowerCase().includes(f)));
+}
+function render() {
+  renderToolbar();
+  const list = availList();
+  document.getElementById('avail').innerHTML = list.map(p =>
+    `<div class="pitem" onclick="pick('${p.name}')" title="勾选加入工作区">
+      <span class="chk">✓</span><span class="nm">${p.name}</span>
+    </div>`).join('') || '<div class="empty">No projects.</div>';
+  document.getElementById('availCount').textContent = list.length;
+
+  const selEl = document.getElementById('sel');
+  selEl.innerHTML = state.rows.length === 0
+    ? '<div class="empty">勾选左侧项目<br>立即加入工作区。</div>'
+    : state.rows.map((r, i) => {
+        const off = r.mode === 'open';
+        const modeIcon = off ? ICO_FOLDER : ICO_BRANCH;   // 分支图 = 创建 worktree + 新分支
+        const modeTitle = off ? '当前：直接打开原项目（点击改为创建 worktree + 新分支）' : '当前：创建 worktree + 新分支（点击改为直接打开）';
+        return `<div class="ritem ${off ? 'off' : ''}">
+          <span class="nm" title="${r.name}">${r.name}</span>
+          <button class="mode ${off ? '' : 'on'}" title="${modeTitle}" onclick="toggleMode(${i})">${modeIcon}</button>
+          <input class="branch" value="${r.branch}" placeholder="新分支名" ${off ? 'disabled' : ''}
+                 oninput="setBranch(${i}, this.value)" />
+          <button class="rm" title="移回左侧" onclick="removeRow(${i})">✕</button>
+        </div>`;
+      }).join('');
+  document.getElementById('selCount').textContent = state.rows.length;
+  sync();
+}
+function sync() {
+  const name = document.getElementById('name').value.trim();
+  document.getElementById('createBtn').disabled = state.rows.length === 0 || !name;
+  const nwt = state.rows.filter(r => r.mode === 'worktree').length;
+  document.getElementById('summary').textContent =
+    state.rows.length === 0 ? '' :
+    `${state.rows.length} 个项目：${nwt} 个将创建 worktree（从远端主分支切新分支），${state.rows.length - nwt} 个直接打开`;
+}
+// 勾选（点击）左栏项：立刻加入右栏
+function pick(name) {
+  state.rows.push({ name, mode: 'worktree', branch: `${name}-${wsName()}` });
+  render();
+}
+function removeRow(i) { state.rows.splice(i, 1); render(); }
+function toggleMode(i) {
+  const r = state.rows[i];
+  r.mode = r.mode === 'worktree' ? 'open' : 'worktree';
+  if (r.mode === 'worktree' && !r.branch) r.branch = `${r.name}-${wsName()}`;
+  render();
+}
+function setBranch(i, v) { state.rows[i].branch = v; sync(); }
+function applyBatch() {
+  const tpl = document.getElementById('batchBranch').value.trim();
+  if (!tpl) return;
+  state.rows.forEach(r => { if (r.mode === 'worktree') r.branch = tpl.replaceAll('{project}', r.name); });
+  render();
+}
+function create() {
+  const name = document.getElementById('name').value.trim();
+  const payload = {
+    op: 'create',
+    name,
+    entries: state.rows.map(r => ({
+      project: PROJECTS.find(p => p.name === r.name).path,
+      mode: r.mode,
+      branch: r.mode === 'worktree' ? r.branch : null,
+      // 实现细节：worktree 从 origin 的默认分支（origin/HEAD）创建，目录 <project>-<workspace>
+    })),
+  };
+  toast('插件收到 (openidea.postMessage):\n\n' + JSON.stringify(payload, null, 2));
+}
+function closeDialog() { toast('弹窗关闭，插件收到 ViewEvent::closed()'); }
+function openWs(name, n) {
+  toast(`打开工作区 "${name}"：依次 host::open_project 打开其中 ${n} 个项目（可配置为每个项目新窗口）`);
+}
+function openProj(name) {
+  const p = PROJECTS.find(x => x.name === name);
+  toast(`打开项目 "${name}"：host::open_project(${p ? p.path : name}, new_window=true)`);
+}
+let toastTimer;
+function toast(html) {
+  const t = document.getElementById('toast');
+  t.innerHTML = html.replaceAll('\n', '<br>');
+  t.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.style.display = 'none', 6000);
+}
+document.querySelectorAll('.cand').forEach(el => el.addEventListener('click', () => {
+  document.querySelectorAll('.cand').forEach(c => c.classList.remove('picked'));
+  el.classList.add('picked');
+  wsIcon = el.dataset.icon;
+  render();
+}));
+// 弹窗默认选两个项目，方便直接看到右栏行布局
+state.rows = [
+  { name: "account_service", mode: 'worktree', branch: "account_service-api-workspace" },
+  { name: "auth_service",    mode: 'open',     branch: "" },
+];
+render();
+renderTree();
+</script>
+
+</body>
+</html>
