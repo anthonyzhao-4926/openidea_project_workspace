@@ -1,5 +1,5 @@
 use crate::model::WorkspaceEntry;
-use openidea_plugin::{Error, Project, host};
+use openidea_plugin::{Error, host};
 
 /// A resolved git action for one workspace entry.
 pub enum Action {
@@ -50,17 +50,26 @@ pub fn plan(entry: &WorkspaceEntry) -> Action {
     }
 }
 
-/// Run an action via `git` in `project`'s root. Reports progress to `task`.
-pub fn run(action: &Action, project: &Project, task: &host::Task) -> Result<(), Error> {
-    let args: Vec<String> = match action {
+/// Run an action via `git` with `git -C <project_path>`, so the command
+/// targets the entry's own repository regardless of which project window is
+/// open. `host::run_process` runs in the plugin's data directory; `-C` points
+/// git at the right repo. Reports progress to `task`.
+///
+/// This works for any project path — including ones added via `pick_directory`
+/// that are not open in the IDE and therefore have no `Project` handle. The
+/// only capability checked is `process:git` (argv is not capability-gated).
+pub fn run(action: &Action, project_path: &str, task: &host::Task) -> Result<(), Error> {
+    let plan_args: Vec<String> = match action {
         Action::None => return Ok(()),
         Action::Worktree { args } | Action::Checkout { args } => args.clone(),
     };
+    let mut args = vec!["-C".to_string(), project_path.to_string()];
+    args.extend(plan_args);
     task.report(0, None, Some(&format!("git {}", args.join(" "))));
     if task.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let out = project.run_process("git", &args, None)?;
+    let out = host::run_process("git", &args, None)?;
     if out.status == Some(0) {
         Ok(())
     } else {
@@ -135,35 +144,51 @@ mod tests {
     }
 
     #[test]
-    fn run_invokes_git_and_succeeds_on_zero_status() {
-        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git", "project.read"]);
-        _m.set_project_root(Some("/p"));
+    fn run_invokes_git_with_c_flag_and_no_cwd() {
+        // host::run_process runs in the plugin data dir (cwd=None); `-C` points
+        // git at the entry's repo. The mock records cwd as None and args as
+        // ["-C", project_path, ...plan_args].
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
         _m.on_process("git", |args, _| {
-            // echo args back so the test can inspect via process_runs
             Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: args.join(" "), stderr: String::new() })
         });
-        let project = _m.invocation().project().expect("project");
         let task = openidea_plugin::host::begin_task("t", false);
         let e = entry(Some("a-ws1"), Some("feat/x"), true);
         let action = plan(&e);
-        run(&action, &project, &task).unwrap();
+        run(&action, "/p/a", &task).unwrap();
         let runs = _m.process_runs();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].args, vec!["worktree", "add", "-b", "feat/x", "/p/a-ws1"]);
-        assert_eq!(runs[0].cwd.as_deref(), Some("/p"));
+        assert_eq!(runs[0].program, "git");
+        assert_eq!(runs[0].args, vec!["-C", "/p/a", "worktree", "add", "-b", "feat/x", "/p/a-ws1"]);
+        assert_eq!(runs[0].cwd, None, "host::run_process has no cwd");
     }
 
     #[test]
     fn run_returns_failed_on_nonzero() {
-        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git", "project.read"]);
-        _m.set_project_root(Some("/p"));
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(128), stdout: String::new(), stderr: "bad".into() })
         });
-        let project = _m.invocation().project().expect("project");
         let task = openidea_plugin::host::begin_task("t", false);
         let action = plan(&entry(Some("a-ws1"), Some("feat/x"), true));
-        let err = run(&action, &project, &task).unwrap_err();
+        let err = run(&action, "/p/a", &task).unwrap_err();
         assert!(matches!(err, Error::Failed(m) if m == "bad"));
+    }
+
+    #[test]
+    fn run_for_pick_added_path_not_open_in_ide() {
+        // The whole point of the -C rewrite: a project path with no Project
+        // handle (not open in the IDE) still runs git correctly. The mock has
+        // no project root set; run only needs process:git.
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: args.join(" "), stderr: String::new() })
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = entry(Some("api-ws1"), None, false);
+        let action = plan(&e);
+        run(&action, "/Users/x/manual/api", &task).unwrap();
+        let runs = _m.process_runs();
+        assert_eq!(runs[0].args[0..2], vec!["-C".to_string(), "/Users/x/manual/api".to_string()]);
     }
 }
