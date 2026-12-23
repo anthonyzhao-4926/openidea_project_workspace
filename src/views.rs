@@ -244,10 +244,7 @@ fn batch_branch(main: &mut crate::Main) -> Result<(), Error> {
 /// `checkout`) operate on the invoking project's repo, so the user should pick
 /// such entries only for projects that share that repo. A later version can
 /// switch cwd per entry.
-fn create_workspace(main: &mut crate::Main, ctx: &Invocation) -> Result<(), Error> {
-    let project = ctx
-        .project()
-        .ok_or_else(|| Error::Failed("Open a project window to run git in.".into()))?;
+fn create_workspace(main: &mut crate::Main, _ctx: &Invocation) -> Result<(), Error> {
     let draft = match std::mem::replace(&mut main.state, ViewState::Loading) {
         ViewState::Draft(d) => d,
         other => {
@@ -266,7 +263,7 @@ fn create_workspace(main: &mut crate::Main, ctx: &Invocation) -> Result<(), Erro
         task.report(i as u32, Some(total), Some(&row.project.name));
         let entry = row.to_entry();
         let action = crate::git::plan(&entry);
-        match crate::git::run(&action, &project, &task) {
+        match crate::git::run(&action, &entry.project_path, &task) {
             Ok(()) => ok_entries.push(entry),
             Err(Error::Cancelled) => break,
             Err(e) => failures.push((row.project.name.clone(), e.to_string())),
