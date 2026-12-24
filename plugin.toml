@@ -1,7 +1,7 @@
 id = "zhaoxin.project-manager"
 name = "Project Manager"
 version = "0.1.0"
-description = "Manage projects: open them in new windows and create workspaces with git worktrees. Scans ~/code_project; other paths can be added via Add Project."
+description = "Manage projects: open them in new windows and create workspaces with git worktrees (stored under ~/code_project/.project_workspaces/<workspace>/<project>). Scans ~/code_project; other paths can be added via Add Project."
 engines.openidea = "^1.25"
 wasm = "dist/plugin.wasm"
 categories = ["tools"]
@@ -16,6 +16,17 @@ id = "projects"
 title = "Projects"
 icon = "folder"
 location = "left"
+
+# Modal create-workspace picker: left column (available projects, search),
+# right column (selected rows with per-row worktree/open mode toggle and a
+# branch-name input), a batch branch template, and a workspace-name field.
+# The page owns all editing state and posts one `create` message on submit.
+[[contributes.dialogs]]
+id = "create-workspace-dialog"
+title = "Create Workspace"
+web = "web/create_workspace.html"
+width = 920
+height = 640
 
 [[contributes.commands]]
 id = "create-workspace"

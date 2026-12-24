@@ -1,0 +1,264 @@
+<!doctype html>
+<!-- Create Workspace dialog ([[contributes.dialogs]] in plugin.toml).
+
+     The page owns all draft state; the plugin never sees intermediate edits.
+     Protocol (openidea.postMessage / openidea.onMessage, JSON):
+       page → plugin  { t: "ready" }                            on load
+       page → plugin  { t: "create", name, entries: [{ path, name, worktree, branch }] }
+       plugin → page  { t: "init", projects: [{ path, name }], workspaceNames: [..] } answer to ready
+
+     Worktree mode starts the new branch from origin's default branch (the
+     plugin resolves it per project); the worktree dir is
+     <workspace>/<project> under the plugin's .project_workspaces root.
+     The branch name is required in worktree mode (empty disables Create),
+     and a duplicate workspace name (one of workspaceNames) disables both
+     buttons too — the instance folder would collide.
+     The title-bar ✕ / Escape just close — nothing is saved unless the user
+     clicks "仅保存" or "保存并打开". The create message carries `open: true`
+     for "保存并打开", so the plugin opens each successful worktree dir. -->
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Create Workspace</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex; flex-direction: column;
+    background: var(--openidea-bg, #1e1f22);
+    color: var(--openidea-fg, #dfe1e5);
+    font-family: var(--openidea-font-ui, system-ui, -apple-system, sans-serif);
+    font-size: var(--openidea-font-size, 13px);
+    line-height: 1.45;
+  }
+  .name-row { display: flex; align-items: center; gap: 10px; padding: 12px 14px 6px; }
+  .name-row .lbl { color: var(--openidea-fg-muted, #bcbec4); white-space: nowrap; }
+  .name-row input {
+    height: var(--openidea-h-field, 28px); flex: 1; max-width: 320px;
+    background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
+    border-radius: var(--openidea-radius-control, 6px); color: var(--openidea-fg);
+    padding: 0 10px; font: inherit; outline: none;
+  }
+  .name-row input:focus { border-color: var(--openidea-focus-ring, #3574f0); }
+  .name-row .hint { color: var(--openidea-fg-faint, #7a7d81); font-size: 12px; }
+  .dbody { display: flex; flex: 1; min-height: 0; padding: 4px 14px 0; }
+  .pane { display: flex; flex-direction: column; flex: 1; min-width: 0;
+          border: 1px solid var(--openidea-border, #3c3f44); border-radius: var(--openidea-radius-control, 6px);
+          background: var(--openidea-bg-elevated, #2b2d30); }
+  .pane + .pane { margin-left: 10px; }
+  .ph { display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+        color: var(--openidea-fg-muted, #bcbec4); font-weight: 600;
+        border-bottom: 1px solid var(--openidea-border, #3c3f44); }
+  .ph .count { margin-left: auto; color: var(--openidea-fg-faint, #7a7d81); font-weight: 400; font-size: 11px; }
+  .search { margin: 8px 10px 4px; height: var(--openidea-h-field, 28px); position: relative; display: flex; align-items: center;
+            background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
+            border-radius: var(--openidea-radius-control, 6px); padding: 0 10px 0 28px; }
+  .search input { flex: 1; background: transparent; border: none; outline: none; color: var(--openidea-fg); font: inherit; }
+  .search svg { position: absolute; left: 8px; width: 14px; height: 14px; color: var(--openidea-fg-faint, #7a7d81); }
+  .batch { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+           border-bottom: 1px solid var(--openidea-border, #3c3f44); }
+  .batch input { height: var(--openidea-h-field, 28px); flex: 1; min-width: 0;
+                 background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
+                 border-radius: var(--openidea-radius-control, 6px); color: var(--openidea-fg);
+                 padding: 0 9px; font: inherit; outline: none; }
+  .batch input:focus { border-color: var(--openidea-focus-ring, #3574f0); }
+  .plist { flex: 1; overflow-y: auto; padding: 4px 6px 8px; }
+  .pitem { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px;
+           border-radius: var(--openidea-radius-control, 6px); cursor: pointer; }
+  .pitem:hover { background: var(--openidea-bg-hover, #393b40); }
+  .pitem .chk { width: 15px; height: 15px; border: 1.5px solid var(--openidea-fg-faint, #7a7d81); border-radius: 3px;
+                flex: none; display: inline-flex; align-items: center; justify-content: center;
+                color: transparent; font-size: 12px; }
+  .pitem:hover .chk { border-color: var(--openidea-accent, #3574f0); color: var(--openidea-accent, #3574f0); }
+  .pitem.checked .chk { border-color: var(--openidea-accent, #3574f0); background: var(--openidea-accent, #3574f0);
+                        color: var(--openidea-fg-button-primary, #fff); }
+  .pitem.checked .nm { color: var(--openidea-fg-muted, #bcbec4); }
+  .pitem .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ritem { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px 0 10px;
+           border-radius: var(--openidea-radius-control, 6px); cursor: default; }
+  .ritem:hover { background: var(--openidea-bg-hover, #393b40); }
+  .ritem .nm { flex: none; width: 180px; min-width: 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mode { flex: none; width: 22px; height: 22px; border-radius: 4px; border: 1px solid transparent;
+          background: transparent; color: var(--openidea-fg-faint, #7a7d81); cursor: pointer;
+          display: inline-flex; align-items: center; justify-content: center; }
+  .mode:hover { border-color: var(--openidea-border-button, #4a4d52); background: var(--openidea-bg-button, #2b2d30); }
+  .mode.on { color: var(--openidea-accent, #3574f0); }
+  .mode svg { width: 15px; height: 15px; }
+  .ritem .branch { flex: 1; min-width: 100px; height: 24px;
+                   background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
+                   border-radius: 4px; color: var(--openidea-fg); padding: 0 8px; font: inherit;
+                   font-size: 12px; outline: none; }
+  .ritem .branch:focus { border-color: var(--openidea-focus-ring, #3574f0); }
+  .ritem .branch:disabled { opacity: .35; }
+  .ritem.off .nm { color: var(--openidea-fg-faint, #7a7d81); }
+  .rm { flex: none; width: 20px; height: 20px; border: none; background: transparent;
+        color: var(--openidea-fg-faint, #7a7d81); border-radius: 4px; cursor: pointer;
+        display: inline-flex; align-items: center; justify-content: center; font-size: 12px; }
+  .rm:hover { background: var(--openidea-bg-hover, #393b40); color: var(--openidea-fg-strong, #fff); }
+  .footer { display: flex; align-items: center; gap: 12px; padding: 10px 14px 12px;
+            border-top: 1px solid var(--openidea-border, #3c3f44); }
+  #summary { color: var(--openidea-fg-faint, #7a7d81); font-size: 12px; }
+  .actions { margin-left: auto; display: flex; gap: 8px; }
+  .btn { height: var(--openidea-h-button, 28px); padding: 0 14px; border-radius: var(--openidea-radius-control, 6px);
+         border: 1px solid var(--openidea-border-button, #4a4d52); background: var(--openidea-bg-button, #2b2d30);
+         color: var(--openidea-fg); cursor: pointer; font: inherit; }
+  .btn:hover { background: var(--openidea-bg-hover, #393b40); }
+  .btn.primary { border-color: transparent; background: var(--openidea-bg-button-primary, #3574f0);
+                 color: var(--openidea-fg-button-primary, #fff); }
+  .btn.primary:hover { background: var(--openidea-bg-button-primary-hover, #2460e0); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .empty { color: var(--openidea-fg-faint, #7a7d81); text-align: center; padding: 40px 10px; font-size: 12px; }
+</style>
+</head>
+<body>
+
+  <div class="name-row">
+    <span class="lbl">Workspace name</span>
+    <input id="name" value="workspace" oninput="sync()" autofocus />
+    <span class="hint">worktree 目录为 ~/code_project/.project_workspaces/&lt;工作区&gt;/&lt;项目&gt;，从远端主分支切新分支</span>
+  </div>
+
+  <div class="dbody">
+    <!-- 左：全部项目，已选的保留并显示勾选状态，再点取消勾选 -->
+    <div class="pane">
+      <div class="ph"><span>Available projects</span><span class="count" id="availCount">0</span></div>
+      <div class="search">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+        <input id="q" placeholder="Search projects…" oninput="render()" />
+      </div>
+      <div class="plist" id="avail"></div>
+    </div>
+
+    <!-- 右：已选 + 每行模式开关/分支 -->
+    <div class="pane">
+      <div class="ph"><span>Selected for workspace</span><span class="count" id="selCount">0</span></div>
+      <div class="batch">
+        <input id="batchBranch" placeholder="新分支名（支持 {project} 占位，应用到所有 worktree 行）" />
+        <button class="btn" onclick="applyBatch()">应用到全部</button>
+      </div>
+      <div class="plist" id="sel"><div class="empty">勾选左侧项目，立即加入工作区。</div></div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span id="summary"></span>
+    <!-- No "关闭" here: on macOS the IDE platform renders its own Close button
+         below the page (Dialog.tsx MAC_CLOSE_BUTTONS) and a second one would
+         duplicate it. Escape and the title-bar ✕ close without saving too. -->
+    <div class="actions">
+      <button class="btn" id="saveBtn" onclick="save(false)" disabled>仅保存</button>
+      <button class="btn primary" id="saveOpenBtn" onclick="save(true)" disabled>保存并打开</button>
+    </div>
+  </div>
+
+<script>
+'use strict';
+const ICO_BRANCH = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="4.5" cy="8" r="1.7"/><circle cx="11.5" cy="4" r="1.7"/><circle cx="11.5" cy="12" r="1.7"/><path d="M6.1 7.4 9.9 4.6M6.1 8.6l3.8 2.8"/></svg>';
+const ICO_FOLDER = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 4.5c0-.6.4-1 1-1h3l1.5 1.5H13c.6 0 1 .4 1 1V11c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z"/></svg>';
+
+let PROJECTS = [];            // [{ path, name }] from the plugin's init
+let WS_NAMES = [];            // saved workspace names, for the duplicate pre-check
+const rows = [];              // [{ path, name, worktree, branch }]
+
+function wsName() { return document.getElementById('name').value.trim() || 'workspace'; }
+function q() { return document.getElementById('q').value.trim().toLowerCase(); }
+function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+
+function render() {
+  const f = q();
+  // 左栏保留全部项目；已选中的显示填充勾选状态，再点一次取消勾选。
+  const avail = PROJECTS.filter(p => !f || p.name.toLowerCase().includes(f));
+  document.getElementById('avail').innerHTML = avail.map(p => {
+    const checked = rows.some(r => r.path === p.path);
+    return `<div class="pitem${checked ? ' checked' : ''}" onclick="pick('${esc(p.path)}')" title="${checked ? '取消勾选（从工作区移除）' : '勾选加入工作区'}">
+       <span class="chk">✓</span><span class="nm">${esc(p.name)}</span>
+     </div>`;
+  }).join('') || '<div class="empty">No projects.</div>';
+  document.getElementById('availCount').textContent = avail.length;
+
+  const sel = document.getElementById('sel');
+  sel.innerHTML = rows.length === 0
+    ? '<div class="empty">勾选左侧项目，立即加入工作区。</div>'
+    : rows.map((r, i) => {
+        const off = !r.worktree;
+        const modeIcon = off ? ICO_FOLDER : ICO_BRANCH;
+        const modeTitle = off
+          ? '当前：直接打开原项目（点击改为创建 worktree + 新分支）'
+          : '当前：创建 worktree + 新分支（从远端主分支；点击改为直接打开）';
+        return `<div class="ritem${off ? ' off' : ''}">
+          <span class="nm" title="${esc(r.name)}">${esc(r.name)}</span>
+          <button class="mode${off ? '' : ' on'}" title="${modeTitle}" onclick="toggleMode(${i})">${modeIcon}</button>
+          <input class="branch" value="${esc(r.branch)}" placeholder="新分支名（必填）" ${off ? 'disabled' : ''}
+                 oninput="setBranch(${i}, this.value)" />
+          <button class="rm" title="取消勾选" onclick="pick('${esc(r.path)}')">✕</button>
+        </div>`;
+      }).join('');
+  document.getElementById('selCount').textContent = rows.length;
+  sync();
+}
+
+function sync() {
+  // worktree 行的分支名必填：空分支、空工作区名、重名或没有项目都禁用两个按钮。
+  const badBranch = rows.some(r => r.worktree && !r.branch.trim());
+  const dup = WS_NAMES.some(n => n === wsName());
+  document.getElementById('saveBtn').disabled = rows.length === 0 || !wsName() || badBranch || dup;
+  document.getElementById('saveOpenBtn').disabled = rows.length === 0 || !wsName() || badBranch || dup;
+  const nwt = rows.filter(r => r.worktree).length;
+  let s = rows.length === 0 ? '' :
+    `${rows.length} 个项目：${nwt} 个将创建 worktree（从远端主分支切新分支），${rows.length - nwt} 个直接打开`;
+  if (badBranch) s += '；worktree 行的分支名不能为空';
+  if (dup) s += '；工作区名已存在，请换个名字';
+  document.getElementById('summary').textContent = s;
+}
+
+function pick(path) {
+  const p = PROJECTS.find(x => x.path === path);
+  if (!p) return;
+  const i = rows.findIndex(r => r.path === path);
+  if (i >= 0) {
+    rows.splice(i, 1);          // 已勾选 → 取消勾选
+  } else {
+    rows.push({ path: p.path, name: p.name, worktree: true, branch: '' });
+  }
+  render();
+}
+function toggleMode(i) {
+  rows[i].worktree = !rows[i].worktree;
+  render();
+}
+function setBranch(i, v) { rows[i].branch = v; sync(); }
+function applyBatch() {
+  const tpl = document.getElementById('batchBranch').value.trim();
+  if (!tpl) return;
+  rows.forEach(r => { if (r.worktree) r.branch = tpl.replaceAll('{project}', r.name); });
+  render();
+}
+
+// "仅保存" (open=false) / "保存并打开" (open=true)：都先发 create 消息再关弹窗。
+// 标题栏 ✕ / Escape 只是关闭，什么都不保存。
+function save(open) {
+  const name = wsName();
+  if (rows.length === 0 || !name) return;
+  if (rows.some(r => r.worktree && !r.branch.trim())) return;
+  if (WS_NAMES.some(n => n === name)) return;   // duplicate name: buttons are already disabled
+  openidea.postMessage(JSON.stringify({
+    t: 'create',
+    name,
+    open,
+    entries: rows.map(r => ({ path: r.path, name: r.name, worktree: r.worktree, branch: r.worktree ? r.branch.trim() : '' })),
+  }));
+  openidea.dialog.close();
+}
+
+openidea.onMessage(raw => {
+  try {
+    const m = JSON.parse(typeof raw === 'string' ? raw : raw.data);
+    if (m.t === 'init' && Array.isArray(m.projects)) { PROJECTS = m.projects; WS_NAMES = Array.isArray(m.workspaceNames) ? m.workspaceNames : []; render(); }
+  } catch (_) { /* ignore malformed */ }
+});
+openidea.postMessage(JSON.stringify({ t: 'ready' }));
+render();
+</script>
+
+</body>
+</html>

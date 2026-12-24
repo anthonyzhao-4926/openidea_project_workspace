@@ -33,156 +33,91 @@ pub struct Workspace {
     pub entries: Vec<WorkspaceEntry>,
 }
 
-/// An editable row in the create-workspace table (UI-facing, not persisted).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DraftRow {
-    pub project: Project,
-    pub worktree: bool,
-    pub worktree_dir: String,
-    pub branch: String,
-    pub create_branch: bool,
-}
-
-/// The in-memory workspace being edited in the view.
-#[derive(Clone, Debug)]
-pub struct WorkspaceDraft {
+/// One row of the create-workspace dialog payload, posted by the dialog page
+/// when the user clicks Create. The page owns all editing state; the plugin
+/// only receives this final list.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CreateEntry {
+    /// Absolute project path.
+    pub path: String,
+    /// Project (folder) name — used to derive the worktree dir.
     pub name: String,
-    pub rows: Vec<DraftRow>,
+    /// `true` = create a worktree beside the project and switch to a new
+    /// branch started from `origin/<default>` (the remote main branch).
+    /// `false` = open the original project as-is, no git work.
+    pub worktree: bool,
+    /// New branch name for worktree mode — required (the dialog disables its
+    /// buttons while any worktree row has an empty branch). Ignored when
+    /// `worktree == false`.
+    pub branch: String,
 }
 
-impl WorkspaceDraft {
-    /// Seed a draft from an already-chosen project set. Each row defaults to
-    /// worktree mode with a new branch `<project>-<workspace>` (the same
-    /// defaults as [`Self::pick`]).
-    pub fn from_projects(name: &str, projects: &[Project]) -> Self {
-        let mut d = Self { name: name.to_string(), rows: Vec::new() };
-        for p in projects {
-            d.pick(p.clone());
-        }
-        d
-    }
-
-    /// Fill every row's branch and mark it for creation.
-    pub fn set_batch_branch(&mut self, branch: &str) {
-        for r in &mut self.rows {
-            r.branch = branch.to_string();
-            r.create_branch = true;
-        }
-    }
-
-    /// Add a project to the draft (from the available column). Defaults to
-    /// worktree mode with `<project>-<workspace>` as the new branch. A no-op if
-    /// the project is already picked.
-    pub fn pick(&mut self, p: Project) {
-        if self.rows.iter().any(|r| r.project.path == p.path) {
-            return;
-        }
-        let name = self.name.clone();
-        self.rows.push(DraftRow {
-            branch: format!("{}-{}", p.name, name),
-            project: p,
-            worktree: true,
-            worktree_dir: String::new(),
-            create_branch: true,
-        });
-        self.recompute_dirs();
-    }
-
-    /// Remove a project from the draft (✕). A no-op if absent.
-    pub fn unpick(&mut self, path: &str) {
-        self.rows.retain(|r| r.project.path != path);
-        self.recompute_dirs();
-    }
-
-    /// Fill each worktree-mode row's `worktree_dir` as `<project>-<workspace>`
-    /// (open-mode rows keep it empty; they don't create a worktree).
-    fn recompute_dirs(&mut self) {
-        for r in &mut self.rows {
-            r.worktree_dir = if r.worktree {
-                format!("{}-{}", r.project.name, self.name)
-            } else {
-                String::new()
-            };
-        }
-    }
-}
-
-impl DraftRow {
-    pub fn to_entry(&self) -> WorkspaceEntry {
-        // Open mode (`worktree == false`) touches no git at all: the original
-        // project is opened as-is, regardless of any branch text typed before
-        // the mode was switched.
+impl CreateEntry {
+    /// Resolve a dialog entry into the persisted [`WorkspaceEntry`].
+    ///
+    /// Worktree mode: the worktree dir is the two-level relative path
+    /// `<workspace>/<project>` (resolved under the plugin-owned workspaces
+    /// root by [`crate::git::worktree_dir_abs`]), and the branch starts from
+    /// `origin/<default>` (the remote main branch, resolved by the caller).
+    /// Open mode touches no git: no worktree, no branch — the original project
+    /// opens as-is.
+    ///
+    /// `create_branch` is always true in worktree mode; an empty `branch` is a
+    /// dialog bug — [`crate::views::create_workspace`] rejects empty-branch
+    /// worktree rows as failures before reaching here.
+    pub fn to_entry(&self, ws_name: &str) -> WorkspaceEntry {
         if !self.worktree {
             return WorkspaceEntry {
-                project_path: self.project.path.clone(),
+                project_path: self.path.clone(),
                 worktree_dir: None,
                 branch: None,
                 create_branch: false,
             };
         }
-        let branch = (!self.branch.is_empty()).then(|| self.branch.clone());
-        let create_branch = self.create_branch && branch.is_some();
+        let dir = format!("{}/{}", ws_name, self.name);
         WorkspaceEntry {
-            project_path: self.project.path.clone(),
-            worktree_dir: Some(self.worktree_dir.clone()),
-            branch,
-            create_branch,
+            project_path: self.path.clone(),
+            worktree_dir: Some(dir),
+            branch: Some(self.branch.clone()),
+            create_branch: true,
         }
     }
 }
 
 #[cfg(test)]
-mod draft_tests {
+mod tests {
     use super::*;
 
-    fn proj(name: &str) -> Project {
-        Project { path: format!("/r/{}", name), name: name.into() }
+    fn ce(name: &str, worktree: bool, branch: &str) -> CreateEntry {
+        CreateEntry { path: format!("/r/{name}"), name: name.into(), worktree, branch: branch.into() }
     }
 
     #[test]
-    fn defaults_match_spec() {
-        // Mockup default: worktree mode, new branch <project>-<workspace>.
-        let d = WorkspaceDraft::from_projects("ws", &[proj("a"), proj("b")]);
-        assert_eq!(d.rows.len(), 2);
-        assert!(d.rows.iter().all(|r| r.worktree && r.create_branch));
-        assert_eq!(d.rows[0].branch, "a-ws");
-        assert_eq!(d.rows[0].worktree_dir, "a-ws");
-    }
-
-    #[test]
-    fn batch_branch_sets_all() {
-        let mut d = WorkspaceDraft::from_projects("ws", &[proj("a"), proj("b")]);
-        d.set_batch_branch("feat/x");
-        assert!(d.rows.iter().all(|r| r.branch == "feat/x" && r.create_branch));
-    }
-
-    #[test]
-    fn to_entry_drops_empty_branch_and_disabled_worktree() {
-        let mut d = WorkspaceDraft::from_projects("ws", &[proj("a")]);
-        d.rows[0].worktree = false;
-        let e = d.rows[0].to_entry();
-        // Open mode: no worktree, no branch — open the original project as-is.
-        assert_eq!(e.worktree_dir, None);
-        assert_eq!(e.branch, None);
-        assert!(!e.create_branch);
-    }
-
-    #[test]
-    fn to_entry_keeps_values_when_set() {
-        let d = WorkspaceDraft::from_projects("ws", &[proj("a")]);
-        let e = d.rows[0].to_entry();
-        assert_eq!(e.worktree_dir.as_deref(), Some("a-ws"));
+    fn worktree_entry_dir_and_branch() {
+        let e = ce("a", true, "a-ws").to_entry("ws");
+        // Two-level dir `<workspace>/<project>`; resolved under the plugin's
+        // workspaces root by git::worktree_dir_abs.
+        assert_eq!(e.worktree_dir.as_deref(), Some("ws/a"));
         assert_eq!(e.branch.as_deref(), Some("a-ws"));
         assert!(e.create_branch);
     }
 
     #[test]
-    fn pick_is_idempotent_and_unpick_removes() {
-        let mut d = WorkspaceDraft { name: "ws".into(), rows: Vec::new() };
-        d.pick(proj("a"));
-        d.pick(proj("a")); // dup ignored
-        assert_eq!(d.rows.len(), 1);
-        d.unpick("/r/a");
-        assert!(d.rows.is_empty());
+    fn worktree_empty_branch_still_creates() {
+        let e = ce("a", true, "").to_entry("ws");
+        // Worktree mode always creates a branch; an empty branch name is a
+        // dialog bug rejected in views::create_workspace before this point.
+        assert_eq!(e.worktree_dir.as_deref(), Some("ws/a"));
+        assert_eq!(e.branch.as_deref(), Some(""));
+        assert!(e.create_branch);
+    }
+
+    #[test]
+    fn open_entry_is_git_free() {
+        // Mode "open": original project opens as-is — no worktree, no branch.
+        let e = ce("a", false, "ignored").to_entry("ws");
+        assert_eq!(e.worktree_dir, None);
+        assert_eq!(e.branch, None);
+        assert!(!e.create_branch);
     }
 }
