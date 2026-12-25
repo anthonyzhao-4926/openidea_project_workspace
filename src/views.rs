@@ -518,15 +518,17 @@ fn previous_branch(entries: &[crate::model::WorkspaceEntry]) -> String {
         .to_string()
 }
 
-/// Existing workspace projects keep their branch name when editing: even if a
-/// dialog payload sends a different branch for a project that was already in
-/// the workspace, the saved branch wins.
+/// Existing workspace projects that already have a new branch name keep both
+/// the worktree mode and the branch name when editing: even if a dialog
+/// payload sends a different branch or switches the mode, the saved values
+/// win.
 fn keep_existing_branch(old: &crate::model::WorkspaceEntry, ce: &CreateEntry) -> CreateEntry {
     let mut next = ce.clone();
-    if next.worktree {
-        if let Some(old_branch) = old.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
-            next.branch = old_branch.to_string();
+    if let Some(old_branch) = old.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        if old.worktree_dir.is_some() {
+            next.worktree = true;
         }
+        next.branch = old_branch.to_string();
     }
     next
 }
@@ -1362,6 +1364,28 @@ mod tests {
         assert_eq!(a.worktree_dir.as_deref(), Some("ws/a"));
         let b = workspaces[0].entries.iter().find(|e| e.project_path == "/r/b").unwrap();
         assert_eq!(b.branch.as_deref(), Some("b-new"), "new project branch is accepted");
+    }
+
+    #[test]
+    fn dialog_update_ignores_mode_switch_for_existing_branch_project() {
+        // A project that already has a new branch name is locked to worktree
+        // mode: switching it to open mode in a payload is ignored and its
+        // worktree/branch are kept.
+        let _m = install_workspace_host("ws");
+        git_ok(&_m);
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/a","name":"a","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        assert!(
+            !_m.process_runs().iter().any(|r| r.program == "git"),
+            "no git cleanup or recreation for a rejected mode switch"
+        );
+        let workspaces = crate::store::load_workspaces();
+        let a = &workspaces[0].entries[0];
+        assert_eq!(a.worktree_dir.as_deref(), Some("ws/a"), "existing worktree mode is kept");
+        assert_eq!(a.branch.as_deref(), Some("a-ws"), "existing branch name is kept");
     }
 
     #[test]

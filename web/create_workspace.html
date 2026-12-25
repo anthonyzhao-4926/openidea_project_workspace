@@ -74,6 +74,7 @@
                  border-radius: var(--openidea-radius-control, 6px); color: var(--openidea-fg);
                  padding: 0 9px; font: inherit; outline: none; text-transform: none; }
   .batch input:focus { border-color: var(--openidea-focus-ring, #3574f0); }
+  .batch input:read-only { opacity: .8; cursor: not-allowed; }
   .plist { flex: 1; overflow-y: auto; padding: 4px 6px 8px; }
   .pitem { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px;
            border-radius: var(--openidea-radius-control, 6px); cursor: pointer; }
@@ -94,6 +95,8 @@
           background: transparent; color: var(--openidea-fg-faint, #7a7d81); cursor: pointer;
           display: inline-flex; align-items: center; justify-content: center; }
   .mode:hover { border-color: var(--openidea-border-button, #4a4d52); background: var(--openidea-bg-button, #2b2d30); }
+  .mode:disabled { opacity: .55; cursor: not-allowed; }
+  .mode:disabled:hover { border-color: transparent; background: transparent; }
   .mode.on { color: var(--openidea-accent, #3574f0); }
   .mode svg { width: 15px; height: 15px; }
   .ritem .branch { flex: 1; min-width: 100px; height: 24px;
@@ -149,7 +152,7 @@
       <div class="ph"><span>Selected for workspace</span><span class="count" id="selCount">0</span></div>
       <div class="batch">
         <input id="batchBranch" placeholder="新分支名（支持 {project} 占位，应用到所有 worktree 行）" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
-        <button class="btn" onclick="applyBatch()">应用到全部</button>
+        <button class="btn" id="batchApplyBtn" onclick="applyBatch()">应用到全部</button>
       </div>
       <div class="plist" id="sel"><div class="empty">勾选左侧项目，立即加入工作区。</div></div>
     </div>
@@ -202,13 +205,15 @@ function render() {
         const off = !r.worktree;
         const locked = !!r.locked;
         const modeIcon = off ? ICO_FOLDER : ICO_BRANCH;
-        const modeTitle = off
-          ? '当前：直接打开原项目（点击改为创建 worktree + 新分支）'
-          : '当前：创建 worktree + 新分支（从远端主分支；点击改为直接打开）';
+        const modeTitle = locked
+          ? '当前：创建 worktree + 新分支（已填写新分支名，不可切换模式）'
+          : off
+            ? '当前：直接打开原项目（点击改为创建 worktree + 新分支）'
+            : '当前：创建 worktree + 新分支（从远端主分支；点击改为直接打开）';
         const branchTitle = locked ? '存量项目分支名不可修改' : '';
         return `<div class="ritem${off ? ' off' : ''}">
           <span class="nm" title="${esc(r.name)}">${esc(r.name)}</span>
-          <button class="mode${off ? '' : ' on'}" title="${modeTitle}" onclick="toggleMode(${i})">${modeIcon}</button>
+          <button class="mode${off ? '' : ' on'}" title="${modeTitle}" ${locked ? 'disabled' : ''} onclick="toggleMode(${i})">${modeIcon}</button>
           <input class="branch${locked ? ' locked' : ''}" value="${esc(r.branch)}" placeholder="新分支名（必填）"
                  ${off ? 'disabled' : ''} ${locked ? 'readonly aria-readonly="true"' : ''} title="${branchTitle}"
                  autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
@@ -258,12 +263,14 @@ function pick(path) {
   render();
 }
 function toggleMode(i) {
+  if (rows[i].locked) return;
   rows[i].worktree = !rows[i].worktree;
   if (rows[i].worktree && !rows[i].branch.trim()) rows[i].branch = DEFAULT_BRANCH;
   render();
 }
 function setBranch(i, v) { if (rows[i].locked) return; rows[i].branch = v; sync(); }
 function applyBatch() {
+  if (EDIT_ORIGINAL) return;
   const tpl = document.getElementById('batchBranch').value.trim();
   if (!tpl) return;
   // Existing (locked) rows keep their saved branch names; only newly added
@@ -325,6 +332,10 @@ openidea.onMessage(raw => {
         const batch = document.getElementById('batchBranch');
         batch.value = DEFAULT_BRANCH;
         batch.placeholder = '新分支名（仅应用到新增项目，支持 {project} 占位）';
+        batch.readOnly = true;
+        batch.setAttribute('aria-readonly', 'true');
+        batch.title = '编辑工作区时不可修改';
+        document.getElementById('batchApplyBtn').disabled = true;
       }
       INITED = true;
       if (typeof m.select === 'string') selectPath(m.select);

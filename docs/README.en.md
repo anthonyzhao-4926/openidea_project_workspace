@@ -46,7 +46,7 @@ The Projects panel lives on the left side of OpenIDEA and automatically scans on
 A workspace is a named collection of projects and their settings. It is stored in plugin storage and also produced as an OpenIDEA workspace folder on disk.
 
 - **Create**: click the button on the right side of the **Workspaces** header to open the dialog, pick multiple projects, choose worktree or open-in-place mode and set branch names, then name it and click **Save only** or **Save and open**.
-- **Edit**: click the edit button on a workspace row to change its name and projects; existing projects keep their saved branch names locked and uneditable, while newly added projects default to the previous new branch name and can be edited individually; adding or removing projects or switching modes creates or cleans up the corresponding worktrees and branches.
+- **Edit**: click the edit button on a workspace row to change its name and projects; existing projects keep their saved branch names locked and uneditable, projects with a branch name cannot switch between worktree and open-in-place mode, and the batch branch input is read-only; newly added projects default to the previous new branch name and can be edited individually; adding or removing projects creates or cleans up the corresponding worktrees and branches.
 - **Open**: click a workspace row to write `.openidea/workspace.json` and load all projects of the workspace at once in a new window.
 - **Delete**: requires confirmation and removes the workspace's worktrees, plugin-created branches, workspace folder, and saved record. **This cannot be undone.**
 

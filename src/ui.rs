@@ -493,11 +493,15 @@ mod tests {
         assert!(html.contains("locked ? 'readonly aria-readonly=\"true\"' : ''"), "existing branches stay visible but read-only");
         assert!(html.contains("value=\"${esc(r.branch)}\""), "locked rows still render their saved branch name");
         assert!(html.contains("if (rows[i].locked) return;"), "locked rows ignore edits");
+        assert!(html.contains("${locked ? 'disabled' : ''}"), "locked rows cannot toggle worktree mode");
+        assert!(html.contains("已填写新分支名，不可切换模式"), "locked mode button tooltip");
         assert!(html.contains("EDIT_ORIGINAL ? DEFAULT_BRANCH : ''"), "new rows take the previous branch");
         assert!(
             html.contains("DEFAULT_BRANCH = typeof m.edit.defaultBranch === 'string'"),
             "edit init reads the previous new branch name"
         );
         assert!(html.contains("r.worktree && !r.locked"), "batch apply skips locked rows");
+        assert!(html.contains("batch.readOnly = true;"), "batch branch input is read-only in edit mode");
+        assert!(html.contains("document.getElementById('batchApplyBtn').disabled = true;"), "batch apply is disabled in edit mode");
     }
 }
