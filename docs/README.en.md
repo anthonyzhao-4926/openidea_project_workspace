@@ -55,3 +55,23 @@ A workspace is a named collection of projects and their settings. It is stored i
 - Creates an isolated worktree and new branch for each project under `~/code_project/.project_workspaces/<workspace>/<project>`, so no repository needs to be cloned again.
 - New branches are created from the remote default branch when possible, falling back to the local `HEAD` when there is no remote or the network is unavailable.
 - Branches and changes are isolated across workspaces and projects, leaving uncommitted changes in the original project directory untouched.
+
+---
+
+## Permissions and security
+
+The plugin requests only the capabilities needed for the features above. The high-risk capabilities are used as follows:
+
+- `process:git`: runs the local `git` command to read branches and remotes, create and remove worktrees and branches, and inspect repositories in a workspace. It does not modify or push to remotes.
+- `process:mkdir`: creates workspace directories such as `~/code_project/.project_workspaces/<workspace>/.openidea` (the plugin filesystem API can write files but cannot create directories).
+- `process:rm`: removes plugin-created worktrees and workspace directories under `~/code_project/.project_workspaces/` when a workspace is deleted or a project is removed from a workspace. Destructive removals require user confirmation and paths are checked to stay under that root.
+- `storage`: persists manually added projects, workspace settings, and the dismissed state of the add-project hint.
+- `fs.write:~/code_project/.project_workspaces`: writes `.openidea/workspace.json` inside a workspace so OpenIDEA can open the whole workspace at once.
+- `fs.read:~/code_project` (optional): scans one level of project directories under `~/code_project`.
+- `fs.read:~/code_project/.project_workspaces` (optional): reads workspace directory information under `~/code_project/.project_workspaces`.
+
+The plugin requests no network capabilities (`network:` / `net:`) and does not upload or download any data.
+
+## License
+
+[GPL-3.0](../LICENSE)

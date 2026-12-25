@@ -49,3 +49,23 @@ Projects 面板位于 OpenIDEA 左侧，打开后自动扫描 `~/code_project` �
 - 为工作区中的项目创建独立 worktree 与新分支，统一放在 `~/code_project/.project_workspaces/<工作区名>/<项目名>` 下，无需重复 clone。
 - 新分支优先基于远端默认分支创建，无远端或离线时回退到本地 `HEAD`。
 - 不同工作区与项目的分支和改动相互隔离，不影响原项目目录中的未提交改动。
+
+---
+
+## 权限与安全说明
+
+插件只申请完成上述功能所必需的能力，所有高危能力用途如下：
+
+- `process:git`：调用本机 `git` 命令读取分支与远端信息、创建和移除 worktree / 分支，以及检查工作区中的仓库状态。不会修改或上传仓库远端内容。
+- `process:mkdir`：创建 `~/code_project/.project_workspaces/<工作区名>/.openidea` 等工作区目录（插件文件 API 只能写文件，不能创建目录）。
+- `process:rm`：在删除工作区或从工作区移除项目时，删除插件创建在 `~/code_project/.project_workspaces/` 下的 worktree / 工作区目录，删除前会请求用户确认，并校验路径位于该根目录内。
+- `storage`：保存手动添加的项目、工作区配置以及“添加项目提示”的关闭状态。
+- `fs.write:~/code_project/.project_workspaces`：写入工作区内的 `.openidea/workspace.json`，用于在 OpenIDEA 中打开整个工作区。
+- `fs.read:~/code_project`（可选）：扫描 `~/code_project` 下的一层项目目录。
+- `fs.read:~/code_project/.project_workspaces`（可选）：读取 `~/code_project/.project_workspaces` 下的工作区目录信息。
+
+插件不申请网络能力（`network:` / `net:`），不会联网上传或下载任何数据。
+
+## 许可证
+
+[GPL-3.0](./LICENSE)
