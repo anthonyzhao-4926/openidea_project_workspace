@@ -200,6 +200,7 @@ pub fn delete(
 ) -> Result<(), Error> {
     if let Some(rel) = &entry.worktree_dir {
         let abs = recorded_worktree_abs(rel, project_path, workspace_folder)?;
+        ensure_worktree_clean(&abs, task)?;
         remove_worktree(project_path, &abs, task)?;
         if entry.create_branch {
             if let Some(b) = &entry.branch {
@@ -208,6 +209,45 @@ pub fn delete(
         }
     }
     Ok(())
+}
+
+/// Refuse to force-remove a worktree that has uncommitted changes or
+/// untracked files. A missing worktree directory is tolerated so cleanup of
+/// an already-removed worktree still works.
+fn ensure_worktree_clean(abs: &str, task: &host::Task) -> Result<(), Error> {
+    let out = run_args(
+        abs,
+        &["status".into(), "--porcelain".into(), "--untracked-files=normal".into()],
+        task,
+        true,
+    )?;
+    if out.status == Some(0) {
+        if out.stdout.trim().is_empty() {
+            return Ok(());
+        }
+        let mut lines: Vec<&str> = out.stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+        let total = lines.len();
+        lines.truncate(5);
+        let mut detail = lines.join("; ");
+        if total > 5 {
+            detail.push_str(&format!("; … ({} files total)", total));
+        }
+        return Err(Error::Failed(format!(
+            "worktree '{abs}' has uncommitted changes or untracked files ({detail}); left it in place. Commit, stash or remove those changes first."
+        )));
+    }
+    let stderr = out.stderr.trim();
+    let lower = stderr.to_lowercase();
+    if lower.contains("cannot change to")
+        || lower.contains("no such file or directory")
+        || lower.contains("does not exist")
+    {
+        return Ok(());
+    }
+    Err(Error::Failed(format!(
+        "cannot inspect worktree '{abs}' before removal; left it in place: {}",
+        if stderr.is_empty() { format!("git status failed (status {:?})", out.status) } else { stderr.to_string() }
+    )))
 }
 
 /// `git worktree remove --force <path>`. Missing / not-a-worktree is success.
@@ -557,9 +597,11 @@ mod tests {
         let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned_ws_a()]);
-        assert_eq!(runs[1].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
+        let owned = owned_ws_a();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].args, vec!["-C", &owned, "status", "--porcelain", "--untracked-files=normal"]);
+        assert_eq!(runs[1].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
+        assert_eq!(runs[2].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
     }
 
     #[test]
@@ -583,8 +625,8 @@ mod tests {
         let e = delete_entry(Some("ws/a"), Some("main"), false);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 1);
-        assert!(runs[0].args.contains(&"remove".to_string()));
+        assert_eq!(runs.len(), 2, "status check then worktree remove");
+        assert!(runs.iter().any(|r| r.args.contains(&"remove".to_string())));
         assert!(!runs.iter().any(|r| r.args.contains(&"branch".to_string())));
     }
 
@@ -611,7 +653,39 @@ mod tests {
         let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 2, "branch -D still ran after the tolerated removal");
+        assert_eq!(runs.len(), 3, "status check, tolerated removal, then branch -D");
+        assert!(runs.iter().any(|r| r.args.contains(&"branch".to_string())));
+    }
+
+    #[test]
+    fn delete_refuses_worktree_with_uncommitted_or_untracked_changes() {
+        // Default safety: a dirty worktree is never force-removed. Report the
+        // affected paths and leave both the worktree and its branch in place.
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: " M src/main.rs\n?? notes.txt\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let err = delete(&e, "/p/a", "ws", &task).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(m) if m.contains("uncommitted changes")
+                && m.contains("src/main.rs") && m.contains("notes.txt")),
+            "unexpected error: {err}"
+        );
+        let runs = _m.process_runs();
+        assert_eq!(runs.len(), 1, "only the status inspection ran");
+        assert!(runs[0].args.contains(&"status".to_string()));
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
     }
 
     #[test]
