@@ -1,0 +1,57 @@
+# Project Workspace
+
+> Project management and multi-project AI development plugin for OpenIDEA.
+
+**English** | [简体中文](./README.zh-CN.md)
+
+`Project Workspace` provides a **Projects** panel on the left side of OpenIDEA for centrally managing local projects, and organizes multiple repositories into **Workspaces** with **Git worktrees**. You can create an independent working directory and new branch for each project in the same workspace, running parallel multi-project AI development tasks without repeatedly cloning, switching branches, or worrying about interfering with uncommitted changes.
+
+- **Project management**: automatically scans `~/code_project` and also supports manually adding any folder; supports filtering, opening in a new window, showing full paths, and refreshing.
+- **Multi-project workspaces**: select multiple projects in a dialog, name them, and save; supports editing, renaming, deleting, and opening the entire workspace in OpenIDEA with one click.
+- **Git worktree**: creates isolated worktrees and new branches for workspace projects on demand, isolating parallel tasks and avoiding branch-switch conflicts.
+
+---
+
+## UI Preview
+
+<!-- Image slot 1: Projects panel screenshot. Save the screenshot as docs/images/projects-panel.png, or update the path below. -->
+- Projects panel overview (workspace list, project list, group header buttons, filter box, etc.).
+  ![Projects panel overview](./assets/左侧面板.png)
+
+<!-- Image slot 2: Create Workspace dialog screenshot. Save the screenshot as docs/images/create-workspace-dialog.png. -->
+
+- Create Workspace dialog (available projects on the left, selected projects on the right, worktree/branch settings).
+  ![Create Workspace dialog](./assets/工作区创建编辑.png)
+
+<!-- Image slot 3: Expanded workspace or Edit Workspace dialog screenshot. Save the screenshot as docs/images/workspace-detail.png. -->
+
+- Workspace usage example.
+  ![Workspace usage example](./assets/工作区使用示例.gif)
+
+
+---
+
+## Core Features
+
+### 1. Project management
+
+The Projects panel lives on the left side of OpenIDEA and automatically scans one level of subdirectories under `~/code_project` when opened.
+
+- **Manual add**: click the `+` button on the right side of the **Projects** header to add any folder; added projects are persisted.
+- **Filter and open**: the top filter box filters workspaces and projects instantly by name or full path; clicking a project row opens it in a new window.
+- **Paths and refresh**: the group header provides a show-full-path switch and a **Refresh** button.
+
+### 2. Multi-project workspaces
+
+A workspace is a named collection of projects and their settings. It is stored in plugin storage and also produced as an OpenIDEA workspace folder on disk.
+
+- **Create**: click the button on the right side of the **Workspaces** header to open the dialog, pick multiple projects, choose worktree or open-in-place mode and set branch names, then name it and click **Save only** or **Save and open**.
+- **Edit**: click the edit button on a workspace row to change its name, projects, and branch settings; adding or removing projects or changing settings creates or cleans up the corresponding worktrees and branches.
+- **Open**: click a workspace row to write `.openidea/workspace.json` and load all projects of the workspace at once in a new window.
+- **Delete**: requires confirmation and removes the workspace's worktrees, plugin-created branches, workspace folder, and saved record. **This cannot be undone.**
+
+### 3. Git worktree isolation
+
+- Creates an isolated worktree and new branch for each project under `~/code_project/.project_workspaces/<workspace>/<project>`, so no repository needs to be cloned again.
+- New branches are created from the remote default branch when possible, falling back to the local `HEAD` when there is no remote or the network is unavailable.
+- Branches and changes are isolated across workspaces and projects, leaving uncommitted changes in the original project directory untouched.
