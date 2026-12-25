@@ -483,4 +483,19 @@ mod tests {
         assert!(html.contains("hint-continue"), "confirm posts the hint-continue message");
         assert!(html.contains("hint-cancel"), "cancel posts the hint-cancel message");
     }
+
+    #[test]
+    fn edit_workspace_page_locks_existing_branches_and_defaults_new_rows() {
+        let html = include_str!("../web/create_workspace.html");
+        assert!(html.contains("存量项目分支名不可修改"), "locked branch tooltip");
+        assert!(html.contains("const locked = !!r.locked;"), "rows know whether they are locked");
+        assert!(html.contains("off || locked ? 'disabled' : ''"), "existing branches are disabled");
+        assert!(html.contains("if (rows[i].locked) return;"), "locked rows ignore edits");
+        assert!(html.contains("EDIT_ORIGINAL ? DEFAULT_BRANCH : ''"), "new rows take the previous branch");
+        assert!(
+            html.contains("DEFAULT_BRANCH = typeof m.edit.defaultBranch === 'string'"),
+            "edit init reads the previous new branch name"
+        );
+        assert!(html.contains("r.worktree && !r.locked"), "batch apply skips locked rows");
+    }
 }

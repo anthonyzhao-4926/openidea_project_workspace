@@ -102,6 +102,7 @@
                    font-size: 12px; outline: none; text-transform: none; }
   .ritem .branch:focus { border-color: var(--openidea-focus-ring, #3574f0); }
   .ritem .branch:disabled { opacity: .35; }
+  .ritem .branch.locked:disabled { opacity: .75; cursor: not-allowed; }
   .ritem.off .nm { color: var(--openidea-fg-faint, #7a7d81); }
   .rm { flex: none; width: 20px; height: 20px; border: none; background: transparent;
         color: var(--openidea-fg-faint, #7a7d81); border-radius: 4px; cursor: pointer;
@@ -172,9 +173,11 @@ const ICO_FOLDER = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" s
 
 let PROJECTS = [];            // [{ path, name }] from the plugin's init
 let WS_NAMES = [];            // saved workspace names, for the duplicate pre-check
-const rows = [];              // [{ path, name, worktree, branch }]
+const rows = [];              // [{ path, name, worktree, branch, locked }]
 let EDIT_ORIGINAL = null;     // set when init.edit is present
 let INITED = false;           // first init prefills; later inits (add) keep the draft
+const ORIGINAL = new Map();   // edit mode: path → { worktree, branch } from the saved workspace
+let DEFAULT_BRANCH = '';      // edit mode: previous new branch name, prefilled for newly added rows
 
 function wsName() { return document.getElementById('name').value.trim(); }
 function q() { return document.getElementById('q').value.trim().toLowerCase(); }
@@ -197,14 +200,17 @@ function render() {
     ? '<div class="empty">勾选左侧项目，立即加入工作区。</div>'
     : rows.map((r, i) => {
         const off = !r.worktree;
+        const locked = !!r.locked;
         const modeIcon = off ? ICO_FOLDER : ICO_BRANCH;
         const modeTitle = off
           ? '当前：直接打开原项目（点击改为创建 worktree + 新分支）'
           : '当前：创建 worktree + 新分支（从远端主分支；点击改为直接打开）';
+        const branchTitle = locked ? '存量项目分支名不可修改' : '';
         return `<div class="ritem${off ? ' off' : ''}">
           <span class="nm" title="${esc(r.name)}">${esc(r.name)}</span>
           <button class="mode${off ? '' : ' on'}" title="${modeTitle}" onclick="toggleMode(${i})">${modeIcon}</button>
-          <input class="branch" value="${esc(r.branch)}" placeholder="新分支名（必填）" ${off ? 'disabled' : ''}
+          <input class="branch${locked ? ' locked' : ''}" value="${esc(r.branch)}" placeholder="新分支名（必填）"
+                 ${off || locked ? 'disabled' : ''} title="${branchTitle}"
                  autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
                  oninput="setBranch(${i}, this.value)" />
           <button class="rm" title="取消勾选" onclick="pick('${esc(r.path)}')">✕</button>
@@ -229,6 +235,16 @@ function sync() {
   document.getElementById('summary').textContent = s;
 }
 
+function makeRow(p) {
+  if (EDIT_ORIGINAL && ORIGINAL.has(p.path)) {
+    const o = ORIGINAL.get(p.path);
+    return { path: p.path, name: p.name, worktree: o.worktree, branch: o.branch,
+             locked: !!(o.worktree && o.branch.trim()) };
+  }
+  return { path: p.path, name: p.name, worktree: true,
+           branch: EDIT_ORIGINAL ? DEFAULT_BRANCH : '', locked: false };
+}
+
 function pick(path) {
   const i = rows.findIndex(r => r.path === path);
   if (i >= 0) {
@@ -238,18 +254,21 @@ function pick(path) {
   }
   const p = PROJECTS.find(x => x.path === path);
   if (!p) return;
-  rows.push({ path: p.path, name: p.name, worktree: true, branch: '' });
+  rows.push(makeRow(p));
   render();
 }
 function toggleMode(i) {
   rows[i].worktree = !rows[i].worktree;
+  if (rows[i].worktree && !rows[i].branch.trim()) rows[i].branch = DEFAULT_BRANCH;
   render();
 }
-function setBranch(i, v) { rows[i].branch = v; sync(); }
+function setBranch(i, v) { if (rows[i].locked) return; rows[i].branch = v; sync(); }
 function applyBatch() {
   const tpl = document.getElementById('batchBranch').value.trim();
   if (!tpl) return;
-  rows.forEach(r => { if (r.worktree) r.branch = tpl.replaceAll('{project}', r.name); });
+  // Existing (locked) rows keep their saved branch names; only newly added
+  // worktree rows take the batch value.
+  rows.forEach(r => { if (r.worktree && !r.locked) r.branch = tpl.replaceAll('{project}', r.name); });
   render();
 }
 function addProject() { openidea.postMessage(JSON.stringify({ t: 'add' })); }
@@ -257,7 +276,7 @@ function selectPath(path) {
   if (!path || rows.some(r => r.path === path)) return;
   const p = PROJECTS.find(x => x.path === path);
   if (!p) return;
-  rows.push({ path: p.path, name: p.name, worktree: true, branch: '' });
+  rows.push(makeRow(p));
 }
 
 // "仅保存" (open=false) / "保存并打开" (open=true)：都先发 create 消息再关弹窗。
@@ -287,11 +306,25 @@ openidea.onMessage(raw => {
       if (m.edit && !INITED) {
         EDIT_ORIGINAL = m.edit.name;
         document.getElementById('name').value = m.edit.name || '';
+        DEFAULT_BRANCH = typeof m.edit.defaultBranch === 'string' ? m.edit.defaultBranch : '';
+        if (!DEFAULT_BRANCH) {
+          (m.edit.entries || []).forEach(e => {
+            const b = (e.branch || '').trim();
+            if (b) DEFAULT_BRANCH = b;
+          });
+        }
         rows.length = 0;
+        ORIGINAL.clear();
         (m.edit.entries || []).forEach(e => {
           if (!PROJECTS.some(p => p.path === e.path)) PROJECTS.push({ path: e.path, name: e.name });
-          rows.push({ path: e.path, name: e.name, worktree: !!e.worktree, branch: e.branch || '' });
+          const row = { path: e.path, name: e.name, worktree: !!e.worktree, branch: e.branch || '',
+                        locked: !!(e.worktree && (e.branch || '').trim()) };
+          rows.push(row);
+          ORIGINAL.set(e.path, { worktree: !!e.worktree, branch: e.branch || '' });
         });
+        const batch = document.getElementById('batchBranch');
+        batch.value = DEFAULT_BRANCH;
+        batch.placeholder = '新分支名（仅应用到新增项目，支持 {project} 占位）';
       }
       INITED = true;
       if (typeof m.select === 'string') selectPath(m.select);

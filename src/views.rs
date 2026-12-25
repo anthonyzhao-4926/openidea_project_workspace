@@ -245,7 +245,11 @@ fn dialog_init_payload(main: &crate::Main, select: Option<&str>) -> serde_json::
                 })
             })
             .collect();
-        payload["edit"] = serde_json::json!({ "name": ws.name, "entries": entries });
+        payload["edit"] = serde_json::json!({
+            "name": ws.name,
+            "defaultBranch": previous_branch(&ws.entries),
+            "entries": entries,
+        });
     }
     if let Some(path) = select {
         payload["select"] = serde_json::Value::String(path.to_string());
@@ -501,6 +505,32 @@ fn entry_matches_dialog(old: &crate::model::WorkspaceEntry, ce: &CreateEntry) ->
     }
 }
 
+/// The branch name prefilled for projects newly added while editing a
+/// workspace: the last saved branch name among its existing entries.
+fn previous_branch(entries: &[crate::model::WorkspaceEntry]) -> String {
+    entries
+        .iter()
+        .filter_map(|e| e.branch.as_deref())
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Existing workspace projects keep their branch name when editing: even if a
+/// dialog payload sends a different branch for a project that was already in
+/// the workspace, the saved branch wins.
+fn keep_existing_branch(old: &crate::model::WorkspaceEntry, ce: &CreateEntry) -> CreateEntry {
+    let mut next = ce.clone();
+    if next.worktree {
+        if let Some(old_branch) = old.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            next.branch = old_branch.to_string();
+        }
+    }
+    next
+}
+
 /// True when this worktree lives under `<workspaces_root>/<ws_name>/…` and
 /// should move with a workspace rename. Legacy bare dirs beside the project
 /// stay where they were created.
@@ -551,7 +581,10 @@ fn update_workspace(
         }
         task.report(step, Some(total), Some(&old_entry.project_path));
         step += 1;
-        let wanted = entries.iter().find(|ce| ce.path == old_entry.project_path);
+        let wanted = entries
+            .iter()
+            .find(|ce| ce.path == old_entry.project_path)
+            .map(|ce| keep_existing_branch(old_entry, ce));
         match wanted {
             None => match crate::git::delete(old_entry, &old_entry.project_path, &task) {
                 Ok(()) => {}
@@ -564,11 +597,11 @@ fn update_workspace(
                     next_entries.push(old_entry.clone());
                 }
             },
-            Some(ce) if entry_matches_dialog(old_entry, ce) => {
+            Some(ce) if entry_matches_dialog(old_entry, &ce) => {
                 next_entries.push(old_entry.clone());
             }
             Some(ce) => match crate::git::delete(old_entry, &old_entry.project_path, &task) {
-                Ok(()) => match apply_dialog_entry(&original_name, ce, &task) {
+                Ok(()) => match apply_dialog_entry(&original_name, &ce, &task) {
                     Ok(entry) => next_entries.push(entry),
                     Err(Error::Cancelled) => break,
                     Err(e) => failures.push((ce.name.clone(), e.to_string())),
@@ -1247,10 +1280,32 @@ mod tests {
         assert_eq!(v["edit"]["entries"][0]["path"], "/r/a");
         assert_eq!(v["edit"]["entries"][0]["worktree"], true);
         assert_eq!(v["edit"]["entries"][0]["branch"], "a-ws");
+        assert_eq!(v["edit"]["defaultBranch"], "a-ws", "previous branch prefills newly added rows");
         assert!(
             v["workspaceNames"].as_array().unwrap().iter().all(|n| n != "ws1"),
             "current name is excluded from the duplicate check so keeping it is allowed"
         );
+    }
+
+    #[test]
+    fn edit_dialog_ready_default_branch_is_last_saved_branch() {
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
+        seed_workspace(
+            "ws1",
+            vec![
+                open_entry("/r/b"),
+                wt_entry("/r/a", "ws1/a", "feat/old"),
+                wt_entry("/r/c", "ws1/c", "feat/last"),
+            ],
+        );
+        let inv = _m.invocation();
+        let mut main =
+            crate::Main { state: refresh_state(), editing_workspace: Some("ws1".into()), ..Default::default() };
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(r#"{"t":"ready"}"#.into()), &inv).unwrap();
+        let msgs = _m.view_messages();
+        let v: serde_json::Value = serde_json::from_str(&msgs[0].1).unwrap();
+        assert_eq!(v["edit"]["defaultBranch"], "feat/last");
     }
 
     #[test]
@@ -1277,6 +1332,36 @@ mod tests {
         let workspaces = crate::store::load_workspaces();
         assert_eq!(workspaces[0].entries.len(), 2);
         assert!(workspaces[0].entries.iter().any(|e| e.project_path == "/r/b"));
+    }
+
+    #[test]
+    fn dialog_update_ignores_branch_change_for_existing_project() {
+        // Existing projects' branch names are immutable: a changed branch in
+        // the update payload is ignored (saved branch wins, no git work), while
+        // a newly added project keeps its own branch.
+        let _m = install_workspace_host("ws");
+        git_ok(&_m);
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/a","name":"a","worktree":true,"branch":"hacked-name"},
+            {"path":"/r/b","name":"b","worktree":true,"branch":"b-new"}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            !runs.iter().any(|r| r.args.contains(&"remove".to_string())),
+            "existing worktree is not removed for a rejected branch change"
+        );
+        let adds: Vec<_> = runs.iter().filter(|r| r.args.contains(&"add".to_string())).collect();
+        assert_eq!(adds.len(), 1, "only the newly added project runs worktree add");
+        assert!(adds[0].args.contains(&"/r/b".to_string()));
+        assert!(adds[0].args.contains(&"b-new".to_string()));
+        let workspaces = crate::store::load_workspaces();
+        let a = workspaces[0].entries.iter().find(|e| e.project_path == "/r/a").unwrap();
+        assert_eq!(a.branch.as_deref(), Some("a-ws"), "existing branch name is kept");
+        assert_eq!(a.worktree_dir.as_deref(), Some("ws/a"));
+        let b = workspaces[0].entries.iter().find(|e| e.project_path == "/r/b").unwrap();
+        assert_eq!(b.branch.as_deref(), Some("b-new"), "new project branch is accepted");
     }
 
     #[test]
