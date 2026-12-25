@@ -48,7 +48,7 @@ A workspace is a named collection of projects and their settings. It is stored i
 - **Create**: click the button on the right side of the **Workspaces** header to open the dialog, pick multiple projects, choose worktree or open-in-place mode and set branch names, then name it and click **Save only** or **Save and open**.
 - **Edit**: click the edit button on a workspace row to change its name and projects; existing projects keep their saved branch names locked and uneditable, projects with a branch name cannot switch between worktree and open-in-place mode, and the batch branch input is read-only; newly added projects default to the previous new branch name and can be edited individually; adding or removing projects creates or cleans up the corresponding worktrees and branches.
 - **Open**: click a workspace row to write `.openidea/workspace.json` and load all projects of the workspace at once in a new window.
-- **Delete**: requires confirmation and removes the workspace's worktrees, plugin-created branches, workspace folder, and saved record. **This cannot be undone.**
+- **Delete**: requires confirmation and removes the workspace's worktrees, plugin-created branches, workspace manifest, and saved record. **This cannot be undone.** The workspace folder is never deleted recursively: only plugin-owned files are removed, and the directory is deleted only when empty; if the directory is shared with another workspace, the directory and its contents are preserved.
 
 ### 3. Git worktree isolation
 
@@ -64,7 +64,7 @@ The plugin requests only the capabilities needed for the features above. The hig
 
 - `process:git`: runs the local `git` command to read branches and remotes, create and remove worktrees and branches, and inspect repositories in a workspace. It does not modify or push to remotes.
 - `process:mkdir`: creates workspace directories such as `~/code_project/.project_workspaces/<workspace>/.openidea` (the plugin filesystem API can write files but cannot create directories).
-- `process:rm`: removes plugin-created worktrees and workspace directories under `~/code_project/.project_workspaces/<workspace>/<project>` when a workspace is deleted or a project is removed from a workspace. Destructive removals require user confirmation and are limited to paths owned by that workspace; linked worktrees created separately are left in place, and a branch still checked out elsewhere is reported instead of being force-removed.
+- `process:rm`: removes plugin-created worktrees under `~/code_project/.project_workspaces/<workspace>/<project>` and removes the workspace manifest when a workspace is deleted or a project is removed from a workspace. It never recursively deletes a workspace directory: the directory is removed only when empty, and a directory whose ownership is not unique (for example two workspace names differing only by case on a case-insensitive filesystem) is preserved with its contents. Destructive removals require user confirmation and are limited to paths owned by that workspace; linked worktrees created separately are left in place, and a branch still checked out elsewhere is reported instead of being force-removed.
 - `storage`: persists manually added projects, workspace settings, and the dismissed state of the add-project hint.
 - `fs.write:~/code_project/.project_workspaces`: writes `.openidea/workspace.json` inside a workspace so OpenIDEA can open the whole workspace at once.
 - `fs.read:~/code_project` (optional): scans one level of project directories under `~/code_project`.

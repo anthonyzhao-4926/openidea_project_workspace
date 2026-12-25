@@ -18,8 +18,10 @@
      The plugin then writes <workspace>/.openidea/workspace.json so the
      folder is a real OpenIdea workspace (version, name, project paths).
      The branch name is required in worktree mode (empty disables Create),
-     and a duplicate workspace name (one of workspaceNames) disables both
-     buttons too — the instance folder would collide.
+     and a duplicate workspace name (one of workspaceNames, compared
+     case-insensitively) disables both buttons too — the instance folder
+     would collide. The plugin re-checks name and folder collisions on the
+     Rust side before running Git.
      The title-bar ✕ / Escape just close — nothing is saved unless the user
      clicks "仅保存" or "保存并打开". The create message carries `open: true`
      for "保存并打开", so the plugin opens the workspace folder. -->
@@ -280,7 +282,7 @@ function sync() {
   const name = wsName();
   const badName = !nameValid(name);
   const badBranch = rows.some(r => r.worktree && !r.branch.trim());
-  const dup = WS_NAMES.some(n => n === name);
+  const dup = WS_NAMES.some(n => n.toLowerCase() === name.toLowerCase());
   const blocked = rows.length === 0 || badName || badBranch || dup;
   document.getElementById('saveBtn').disabled = blocked;
   document.getElementById('saveOpenBtn').disabled = blocked;
@@ -290,7 +292,7 @@ function sync() {
   if (!name) s += (s ? '；' : '') + '工作区名不能为空';
   else if (badName) s += (s ? '；' : '') + '工作区名不能包含路径分隔符、控制字符或以 . / .. 命名';
   if (badBranch) s += '；worktree 行的分支名不能为空';
-  if (dup) s += '；工作区名已存在，请换个名字';
+  if (dup) s += '；工作区名已存在（不区分大小写），请换个名字';
   document.getElementById('summary').textContent = s;
 }
 
@@ -346,7 +348,8 @@ function save(open) {
   const name = wsName();
   if (rows.length === 0 || !nameValid(name)) return;
   if (rows.some(r => r.worktree && !r.branch.trim())) return;
-  if (WS_NAMES.some(n => n === name)) return;   // duplicate name: buttons are already disabled
+  // duplicate name (case-insensitive): buttons are already disabled
+  if (WS_NAMES.some(n => n.toLowerCase() === name.toLowerCase())) return;
   const payload = {
     t: EDIT_ORIGINAL ? 'update' : 'create',
     name,

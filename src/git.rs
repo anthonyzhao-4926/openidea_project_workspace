@@ -171,32 +171,6 @@ fn run_args(
     host::run_process("git", &args, None)
 }
 
-/// Move a linked worktree to a new absolute path (`git worktree move`).
-/// Used when a workspace is renamed so existing worktrees follow the new
-/// `<workspaces_root>/<name>/<project>` folder. Missing source is a failure
-/// so the caller can keep the old workspace name.
-pub fn move_worktree(project_path: &str, from: &str, to: &str, task: &host::Task) -> Result<(), Error> {
-    if from == to {
-        return Ok(());
-    }
-    let out = run_args(
-        project_path,
-        &["worktree".into(), "move".into(), from.into(), to.into()],
-        task,
-        false,
-    )?;
-    if out.status == Some(0) {
-        Ok(())
-    } else {
-        let raw = out.stderr.trim();
-        Err(Error::Failed(if raw.is_empty() {
-            format!("git worktree move failed (status {:?})", out.status)
-        } else {
-            raw.to_string()
-        }))
-    }
-}
-
 /// Delete one entry's on-disk artifacts: `git worktree remove --force <abs>`
 /// for a worktree entry (removes the whole worktree folder and its files plus
 /// git's worktree metadata), then `git branch -D <branch>` when the entry

@@ -1,6 +1,6 @@
 id = "anthonyzhao.project-workspace"
 name = "Project Workspace"
-version = "0.1.1"
+version = "0.1.2"
 description = "1. 项目管理：扫描 ~/code_project 或手动添加路径，展示项目列表，在新窗口快速打开项目。\n2. 多项目 AI 开发：工作区聚合多个仓库，支持独立分支与 git worktree，让 AI 多项目开发更高效。\n3. git worktree：无需重复 clone，独立工作目录隔离并行任务，避免分支切换冲突和未提交改动被干扰。\n\n---\n\n1. Project management: scans ~/code_project or lets you add any path manually, displays a project list, and opens projects quickly in new windows.\n2. Multi-project AI development: workspaces bring multiple repositories together with independent branches and git worktrees, making multi-project AI development more efficient.\n3. Git worktree: no duplicate clones; isolated working directories keep parallel tasks apart and prevent branch-switch conflicts or interference with uncommitted changes."
 engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"

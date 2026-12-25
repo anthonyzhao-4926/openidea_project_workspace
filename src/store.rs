@@ -45,6 +45,7 @@ mod tests {
     fn sample() -> Workspace {
         Workspace {
             name: "ws1".into(),
+            folder: "ws1".into(),
             created_at: 1700000000,
             entries: vec![WorkspaceEntry {
                 project_path: "/p/a".into(),
