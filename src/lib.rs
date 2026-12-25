@@ -14,11 +14,13 @@ pub struct Main {
     pub state: views::ViewState,
     /// When set, the next dialog `ready` opens in edit mode for this workspace.
     pub editing_workspace: Option<String>,
+    /// Where an Add Project request came from while the hint dialog is open.
+    pub pending_add: Option<views::PendingAdd>,
 }
 
 impl Default for Main {
     fn default() -> Self {
-        Self { state: views::ViewState::Loading, editing_workspace: None }
+        Self { state: views::ViewState::Loading, editing_workspace: None, pending_add: None }
     }
 }
 

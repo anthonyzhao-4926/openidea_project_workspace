@@ -32,9 +32,24 @@ const DIALOG_ID: &str = "create-workspace-dialog";
 /// is answered with the saved workspace so the form is prefilled.
 const EDIT_DIALOG_ID: &str = "edit-workspace-dialog";
 
+/// Modal shown before the directory picker until the user ticks
+/// "后续不再提示". Remembers where the Add Project click came from so the
+/// picker continues in the right surface.
+const HINT_DIALOG_ID: &str = "add-project-hint-dialog";
+
+/// The surface that requested Add Project while the hint dialog is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingAdd {
+    /// The projects pane's Add Project button.
+    Pane,
+    /// The Add Project button inside the create / edit workspace dialog.
+    Dialog(String),
+}
+
 /// Command entry called by [`Plugin::run_command`](openidea_plugin::Plugin::run_command).
 ///
-/// `refresh` forces a rescan; `create-workspace` opens the dialog.
+/// `refresh` forces a rescan; `create-workspace` opens the dialog;
+/// `reset-add-project-hint` re-enables the Add Project hint dialog.
 pub fn handle_command(main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Result<Option<String>, Error> {
     match id {
         "refresh" => {
@@ -46,6 +61,10 @@ pub fn handle_command(main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Re
             main.editing_workspace = None;
             open_dialog(DIALOG_ID)?;
             Ok(None)
+        }
+        "reset-add-project-hint" => {
+            store::set_add_project_hint_dismissed(false)?;
+            Ok(Some("Add Project hint enabled again.".into()))
         }
         _ => Err(Error::NotFound(format!("command {id}"))),
     }
@@ -91,6 +110,9 @@ impl Views for crate::Main {
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, _ctx: &Invocation) -> Result<(), Error> {
+        if view == HINT_DIALOG_ID {
+            return handle_hint_dialog_event(self, event);
+        }
         if view == DIALOG_ID || view == EDIT_DIALOG_ID {
             return handle_dialog_event(self, view, event);
         }
@@ -141,7 +163,12 @@ fn handle_dialog_event(main: &mut crate::Main, view: &str, event: ViewEvent) -> 
                         host::refresh_view(VIEW_ID);
                     }
                     ui::Message::Add => {
-                        add_project_from_dialog(main, view)?;
+                        if store::add_project_hint_dismissed() {
+                            add_project_from_dialog(main, view)?;
+                        } else {
+                            main.pending_add = Some(PendingAdd::Dialog(view.to_string()));
+                            open_dialog(HINT_DIALOG_ID)?;
+                        }
                     }
                     // Projects-pane-only messages are not dialog business;
                     // ignore them instead of acting on a stale frame.
@@ -153,6 +180,41 @@ fn handle_dialog_event(main: &mut crate::Main, view: &str, event: ViewEvent) -> 
         // draft, so there is nothing to clean up.
         _ => {
             main.editing_workspace = None;
+        }
+    }
+    Ok(())
+}
+
+/// Events of the Add Project hint dialog. Confirming proceeds with the
+/// directory pick (and suppresses future hints when the box was ticked);
+/// closing via Cancel / Escape / ✕ leaves the setting untouched. The pending
+/// source is kept on close so a stray close cannot cancel a confirm that
+/// arrives after it; the next Add Project click overwrites it.
+fn handle_hint_dialog_event(main: &mut crate::Main, event: ViewEvent) -> Result<(), Error> {
+    if let ViewEvent::Message(raw) = event {
+        match ui::Message::decode(&raw) {
+            Some(ui::Message::AddHintContinue { dont_show_again }) => {
+                if dont_show_again {
+                    store::set_add_project_hint_dismissed(true)?;
+                }
+                match main.pending_add.take() {
+                    Some(PendingAdd::Pane) => {
+                        add_project(main)?;
+                        host::refresh_view(VIEW_ID);
+                    }
+                    Some(PendingAdd::Dialog(view)) => {
+                        add_project_from_dialog(main, &view)?;
+                    }
+                    None => {}
+                }
+            }
+            Some(ui::Message::AddHintCancel { dont_show_again }) => {
+                if dont_show_again {
+                    store::set_add_project_hint_dismissed(true)?;
+                }
+                main.pending_add = None;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -200,7 +262,12 @@ fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error>
             host::open_project(&path, true)?;
         }
         ui::Message::Add => {
-            add_project(main)?;
+            if store::add_project_hint_dismissed() {
+                add_project(main)?;
+            } else {
+                main.pending_add = Some(PendingAdd::Pane);
+                open_dialog(HINT_DIALOG_ID)?;
+            }
         }
         ui::Message::Remove { path } => {
             remove_manual_project(main, &path)?;
@@ -229,7 +296,11 @@ fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error>
         // Filter typing and expand/collapse never reach the plugin: the page
         // handles them locally over embedded data. Dialog-only messages have
         // no meaning on the projects pane.
-        ui::Message::Ready | ui::Message::Create { .. } | ui::Message::Update { .. } => {}
+        ui::Message::Ready
+        | ui::Message::Create { .. }
+        | ui::Message::Update { .. }
+        | ui::Message::AddHintContinue { .. }
+        | ui::Message::AddHintCancel { .. } => {}
     }
     Ok(())
 }
@@ -927,6 +998,7 @@ mod tests {
         // Projects pane: persist the folder, refresh the pane, and tell the
         // dialog to auto-check the new path.
         let _m = MockHost::install().with_capabilities(&["storage"]);
+        store::set_add_project_hint_dismissed(true).unwrap();
         _m.answer_next_prompt(Some(&["/Users/x/picked"]));
         let inv = _m.invocation();
         let mut main = crate::Main { state: refresh_state(), ..Default::default() };
@@ -947,6 +1019,7 @@ mod tests {
     #[test]
     fn dialog_add_cancel_is_silent() {
         let _m = MockHost::install().with_capabilities(&["storage"]);
+        store::set_add_project_hint_dismissed(true).unwrap();
         _m.answer_next_prompt(None);
         let inv = _m.invocation();
         let mut main = crate::Main { state: refresh_state(), ..Default::default() };
@@ -1162,7 +1235,8 @@ mod tests {
             }],
         );
         let inv = _m.invocation();
-        let mut main = crate::Main { state: refresh_state(), editing_workspace: Some("ws1".into()) };
+        let mut main =
+            crate::Main { state: refresh_state(), editing_workspace: Some("ws1".into()), ..Default::default() };
         main.handle(EDIT_DIALOG_ID, ViewEvent::Message(r#"{"t":"ready"}"#.into()), &inv).unwrap();
         let msgs = _m.view_messages();
         assert_eq!(msgs.len(), 1);
@@ -1303,12 +1377,136 @@ mod tests {
     #[test]
     fn add_project_button_scripts_pick_and_persists() {
         let _m = MockHost::install().with_capabilities(&["storage"]);
+        store::set_add_project_hint_dismissed(true).unwrap();
         _m.answer_next_prompt(Some(&["/Users/x/picked"]));
         let inv = _m.invocation();
         let mut main = crate::Main::default();
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
         let ViewState::Projects { items, .. } = &main.state else { panic!() };
         assert!(items.iter().any(|p| p.path == "/Users/x/picked"));
+    }
+
+    #[test]
+    fn add_project_shows_hint_then_continues_and_dismisses() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        _m.answer_next_prompt(Some(&["/Users/x/picked"]));
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+
+        // First click: hint opens, no picker yet, nothing persisted.
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        assert!(_m.revealed_views().iter().any(|v| v == HINT_DIALOG_ID), "hint dialog revealed");
+        assert_eq!(main.pending_add, Some(PendingAdd::Pane));
+        assert!(crate::manual::manual_projects().is_empty(), "no pick before confirming");
+        assert!(!store::add_project_hint_dismissed());
+
+        // Confirm with the box ticked: persist dismissal and run the picker.
+        main.handle(
+            HINT_DIALOG_ID,
+            ViewEvent::Message(r#"{"t":"hint-continue","dontShowAgain":true}"#.into()),
+            &inv,
+        )
+        .unwrap();
+        assert!(store::add_project_hint_dismissed(), "checkbox persists the dismissal");
+        assert!(crate::manual::manual_projects().iter().any(|p| p.path == "/Users/x/picked"));
+        assert!(_m.refreshed_views().iter().any(|v| v == VIEW_ID), "pane refreshed after add");
+        assert_eq!(main.pending_add, None);
+
+        // Later click skips the hint and picks directly.
+        let before = _m.revealed_views().iter().filter(|v| *v == HINT_DIALOG_ID).count();
+        _m.answer_next_prompt(Some(&["/Users/x/second"]));
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        let after = _m.revealed_views().iter().filter(|v| *v == HINT_DIALOG_ID).count();
+        assert_eq!(before, after, "dismissed hint does not reopen");
+        assert!(crate::manual::manual_projects().iter().any(|p| p.path == "/Users/x/second"));
+    }
+
+    #[test]
+    fn hint_continue_without_checkbox_keeps_hint_enabled() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        _m.answer_next_prompt(Some(&["/Users/x/picked"]));
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        main.handle(
+            HINT_DIALOG_ID,
+            ViewEvent::Message(r#"{"t":"hint-continue","dontShowAgain":false}"#.into()),
+            &inv,
+        )
+        .unwrap();
+        assert!(!store::add_project_hint_dismissed(), "unchecked box keeps prompting");
+        assert!(crate::manual::manual_projects().iter().any(|p| p.path == "/Users/x/picked"));
+    }
+
+    #[test]
+    fn hint_cancel_with_checkbox_dismisses_without_adding() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        _m.answer_next_prompt(Some(&["/Users/x/picked"]));
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        main.handle(
+            HINT_DIALOG_ID,
+            ViewEvent::Message(r#"{"t":"hint-cancel","dontShowAgain":true}"#.into()),
+            &inv,
+        )
+        .unwrap();
+        assert!(store::add_project_hint_dismissed(), "cancel button also persists the checkbox");
+        assert!(crate::manual::manual_projects().is_empty(), "cancel does not add a project");
+        assert_eq!(main.pending_add, None);
+    }
+
+    #[test]
+    fn hint_cancel_without_checkbox_keeps_hint_enabled() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        main.handle(
+            HINT_DIALOG_ID,
+            ViewEvent::Message(r#"{"t":"hint-cancel","dontShowAgain":false}"#.into()),
+            &inv,
+        )
+        .unwrap();
+        assert!(!store::add_project_hint_dismissed(), "unchecked cancel keeps prompting");
+        assert_eq!(main.pending_add, None);
+    }
+
+    #[test]
+    fn reset_add_project_hint_command_reenables_hint() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        store::set_add_project_hint_dismissed(true).unwrap();
+        let inv = _m.invocation();
+        let mut main = crate::Main::default();
+        let result = handle_command(&mut main, "reset-add-project-hint", &inv).unwrap();
+        assert!(result.is_some(), "command confirms the reset");
+        assert!(!store::add_project_hint_dismissed(), "hint is enabled again");
+    }
+
+    #[test]
+    fn dialog_add_shows_hint_and_resumes_in_that_dialog() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        _m.answer_next_prompt(Some(&["/Users/x/picked"]));
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(DIALOG_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        assert!(_m.revealed_views().iter().any(|v| v == HINT_DIALOG_ID));
+        assert_eq!(main.pending_add, Some(PendingAdd::Dialog(DIALOG_ID.into())));
+        assert!(_m.view_messages().is_empty(), "create dialog is not updated before confirm");
+
+        main.handle(
+            HINT_DIALOG_ID,
+            ViewEvent::Message(r#"{"t":"hint-continue","dontShowAgain":false}"#.into()),
+            &inv,
+        )
+        .unwrap();
+        assert!(crate::manual::manual_projects().iter().any(|p| p.path == "/Users/x/picked"));
+        let msgs = _m.view_messages();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, DIALOG_ID);
+        let v: serde_json::Value = serde_json::from_str(&msgs[0].1).unwrap();
+        assert_eq!(v["t"], "init");
+        assert_eq!(v["select"], "/Users/x/picked");
     }
 
     #[test]

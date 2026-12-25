@@ -33,6 +33,13 @@ pub enum Message {
     Remove { path: String },
     /// Begin a new workspace draft — opens the create-workspace dialog.
     NewWorkspace,
+    /// The Add Project hint dialog was confirmed. `dont_show_again` is the
+    /// checkbox state ("后续不再提示"); when true the hint is suppressed from
+    /// now on, then the original Add Project flow proceeds.
+    AddHintContinue { dont_show_again: bool },
+    /// The Add Project hint dialog was cancelled. When `dont_show_again` is
+    /// true the hint is suppressed even though no project was added.
+    AddHintCancel { dont_show_again: bool },
     /// Edit a saved workspace — opens the edit-workspace dialog.
     WsEdit { name: String },
     /// Refresh.
@@ -66,6 +73,12 @@ impl Message {
             "add" => Some(Message::Add),
             "remove" => Some(Message::Remove { path: str_field(obj, "path") }),
             "new-workspace" => Some(Message::NewWorkspace),
+            "hint-continue" => Some(Message::AddHintContinue {
+                dont_show_again: obj.get("dontShowAgain").and_then(|v| v.as_bool()).unwrap_or(false),
+            }),
+            "hint-cancel" => Some(Message::AddHintCancel {
+                dont_show_again: obj.get("dontShowAgain").and_then(|v| v.as_bool()).unwrap_or(false),
+            }),
             "ws-edit" => Some(Message::WsEdit { name: str_field(obj, "name") }),
             "refresh" => Some(Message::Refresh),
             "show-path" => Some(Message::ShowPath { on: obj.get("on").and_then(|v| v.as_bool()).unwrap_or(false) }),
@@ -291,6 +304,22 @@ mod tests {
         assert_eq!(Message::decode(r#"{"t":"add"}"#), Some(Message::Add));
         assert_eq!(Message::decode(r#"{"t":"remove","path":"/opt/x"}"#), Some(Message::Remove { path: "/opt/x".into() }));
         assert_eq!(Message::decode(r#"{"t":"new-workspace"}"#), Some(Message::NewWorkspace));
+        assert_eq!(
+            Message::decode(r#"{"t":"hint-continue","dontShowAgain":true}"#),
+            Some(Message::AddHintContinue { dont_show_again: true })
+        );
+        assert_eq!(
+            Message::decode(r#"{"t":"hint-continue"}"#),
+            Some(Message::AddHintContinue { dont_show_again: false })
+        );
+        assert_eq!(
+            Message::decode(r#"{"t":"hint-cancel","dontShowAgain":true}"#),
+            Some(Message::AddHintCancel { dont_show_again: true })
+        );
+        assert_eq!(
+            Message::decode(r#"{"t":"hint-cancel"}"#),
+            Some(Message::AddHintCancel { dont_show_again: false })
+        );
         assert_eq!(Message::decode(r#"{"t":"ws-edit","name":"ws1"}"#), Some(Message::WsEdit { name: "ws1".into() }));
         assert_eq!(Message::decode(r#"{"t":"refresh"}"#), Some(Message::Refresh));
         assert_eq!(Message::decode(r#"{"t":"show-path","on":true}"#), Some(Message::ShowPath { on: true }));
@@ -440,5 +469,18 @@ mod tests {
         assert!(html.contains(".pm-row.with-path .pm-name{flex:0 1 auto}"), "name does not stretch when path is shown");
         assert!(html.contains("text-align:left"), "path is left-aligned after the name");
         assert!(html.contains("show-path"), "toggle persists via a plugin message");
+    }
+
+    #[test]
+    fn add_project_hint_page_defaults_unchecked() {
+        let html = include_str!("../web/add_project_hint.html");
+        assert!(html.contains("将项目放到 <code>~/code_project</code> 下可以自动扫描列出"));
+        assert!(html.contains("后续不再提示"));
+        assert!(
+            html.contains(r#"<input type="checkbox" id="dontShowAgain">"#),
+            "checkbox has no checked attribute by default"
+        );
+        assert!(html.contains("hint-continue"), "confirm posts the hint-continue message");
+        assert!(html.contains("hint-cancel"), "cancel posts the hint-cancel message");
     }
 }

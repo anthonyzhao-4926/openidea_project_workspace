@@ -43,6 +43,16 @@ web = "web/create_workspace.html"
 width = 920
 height = 640
 
+# Shown when Add Project is clicked and the user has not ticked "后续不再提示".
+# The page posts `hint-continue` with the checkbox state, then closes; the
+# plugin persists the dismissal and continues with the directory picker.
+[[contributes.dialogs]]
+id = "add-project-hint-dialog"
+title = "Add Project"
+web = "web/add_project_hint.html"
+width = 440
+height = 220
+
 [[contributes.commands]]
 id = "create-workspace"
 title = "Project Workspace: Create Workspace"
@@ -52,5 +62,11 @@ icon = "icon.svg"
 [[contributes.commands]]
 id = "refresh"
 title = "Project Workspace: Refresh Projects"
+category = "Project Workspace"
+icon = "icon.svg"
+
+[[contributes.commands]]
+id = "reset-add-project-hint"
+title = "Project Workspace: Reset Add Project Hint"
 category = "Project Workspace"
 icon = "icon.svg"

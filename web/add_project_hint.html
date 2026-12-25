@@ -1,0 +1,96 @@
+<!doctype html>
+<!-- Add Project hint dialog ([[contributes.dialogs]] in plugin.toml).
+
+     Shown when the user clicks Add Project (in the projects pane or in the
+     workspace dialog) and has not dismissed the hint yet. The checkbox is
+     unchecked by default; "继续添加" posts the checkbox state and the plugin
+     persists the dismissal only when it is checked. Cancel / Escape / the
+     title-bar ✕ close without changing the setting or adding a project. -->
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Add Project</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex; flex-direction: column;
+    background: var(--openidea-bg, #1e1f22);
+    color: var(--openidea-fg, #dfe1e5);
+    font-family: var(--openidea-font-ui, system-ui, -apple-system, sans-serif);
+    font-size: var(--openidea-font-size, 13px);
+    line-height: 1.55;
+  }
+  .body { flex: 1; padding: 16px 18px 10px; overflow-y: auto; }
+  .msg { margin: 0 0 14px; }
+  .msg code {
+    padding: 1px 5px; border-radius: 4px;
+    background: var(--openidea-bg-elevated, #2b2d30);
+    border: 1px solid var(--openidea-border, #3c3f44);
+    color: var(--openidea-fg-strong, #fff);
+    font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 12px;
+  }
+  .check {
+    display: inline-flex; align-items: center; gap: 8px;
+    color: var(--openidea-fg-muted, #bcbec4); cursor: pointer; user-select: none;
+  }
+  .check input { width: 14px; height: 14px; margin: 0; accent-color: var(--openidea-accent, #3574f0); }
+  .footer {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 18px 14px;
+    border-top: 1px solid var(--openidea-border, #3c3f44);
+  }
+  .actions { margin-left: auto; display: flex; gap: 8px; }
+  .btn {
+    height: var(--openidea-h-button, 28px); padding: 0 14px;
+    border-radius: var(--openidea-radius-control, 6px);
+    border: 1px solid var(--openidea-border-button, #4a4d52);
+    background: var(--openidea-bg-button, #2b2d30);
+    color: var(--openidea-fg); cursor: pointer; font: inherit;
+  }
+  .btn:hover { background: var(--openidea-bg-hover, #393b40); }
+  .btn.primary {
+    border-color: transparent;
+    background: var(--openidea-bg-button-primary, #3574f0);
+    color: var(--openidea-fg-button-primary, #fff);
+  }
+  .btn.primary:hover { background: var(--openidea-bg-button-primary-hover, #2460e0); }
+</style>
+</head>
+<body spellcheck="false">
+  <div class="body">
+    <p class="msg">将项目放到 <code>~/code_project</code> 下可以自动扫描列出。</p>
+  </div>
+  <div class="footer">
+    <label class="check">
+      <input type="checkbox" id="dontShowAgain">
+      <span>后续不再提示</span>
+    </label>
+    <div class="actions">
+      <button class="btn" onclick="cancel()">取消</button>
+      <button class="btn primary" id="okBtn" onclick="proceed()" autofocus>继续添加</button>
+    </div>
+  </div>
+<script>
+'use strict';
+function proceed() {
+  openidea.postMessage(JSON.stringify({
+    t: 'hint-continue',
+    dontShowAgain: document.getElementById('dontShowAgain').checked,
+  }));
+  openidea.dialog.close();
+}
+function cancel() {
+  openidea.postMessage(JSON.stringify({
+    t: 'hint-cancel',
+    dontShowAgain: document.getElementById('dontShowAgain').checked,
+  }));
+  openidea.dialog.close();
+}
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') { e.preventDefault(); proceed(); }
+});
+</script>
+</body>
+</html>

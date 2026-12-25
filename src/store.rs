@@ -3,6 +3,7 @@ use openidea_plugin::{Error, host};
 
 const KEY: &str = "workspaces";
 const SHOW_PATH_KEY: &str = "show-project-path";
+const ADD_PROJECT_HINT_KEY: &str = "hide-add-project-hint";
 
 pub fn load_workspaces() -> Vec<Workspace> {
     match host::storage::get(KEY) {
@@ -23,6 +24,16 @@ pub fn show_project_path() -> bool {
 
 pub fn set_show_project_path(on: bool) -> Result<(), Error> {
     host::storage::set(SHOW_PATH_KEY, if on { "1" } else { "0" })
+}
+
+/// Whether the Add Project hint dialog is still shown. Defaults to on (the
+/// user has not ticked "don't show again" yet).
+pub fn add_project_hint_dismissed() -> bool {
+    matches!(host::storage::get(ADD_PROJECT_HINT_KEY), Ok(Some(v)) if v == "1" || v == "true")
+}
+
+pub fn set_add_project_hint_dismissed(dismissed: bool) -> Result<(), Error> {
+    host::storage::set(ADD_PROJECT_HINT_KEY, if dismissed { "1" } else { "0" })
 }
 
 #[cfg(test)]
@@ -75,5 +86,16 @@ mod tests {
         assert!(show_project_path());
         set_show_project_path(false).unwrap();
         assert!(!show_project_path());
+    }
+
+    #[test]
+    fn add_project_hint_defaults_on_and_dismisses() {
+        let _m = MockHost::install();
+        let _ = host::storage::delete(ADD_PROJECT_HINT_KEY);
+        assert!(!add_project_hint_dismissed(), "hint is shown by default");
+        set_add_project_hint_dismissed(true).unwrap();
+        assert!(add_project_hint_dismissed());
+        set_add_project_hint_dismissed(false).unwrap();
+        assert!(!add_project_hint_dismissed());
     }
 }
