@@ -489,7 +489,9 @@ mod tests {
         let html = include_str!("../web/create_workspace.html");
         assert!(html.contains("存量项目分支名不可修改"), "locked branch tooltip");
         assert!(html.contains("const locked = !!r.locked;"), "rows know whether they are locked");
-        assert!(html.contains("off || locked ? 'disabled' : ''"), "existing branches are disabled");
+        assert!(html.contains("off ? 'disabled' : ''"), "open rows disable the branch input");
+        assert!(html.contains("locked ? 'readonly aria-readonly=\"true\"' : ''"), "existing branches stay visible but read-only");
+        assert!(html.contains("value=\"${esc(r.branch)}\""), "locked rows still render their saved branch name");
         assert!(html.contains("if (rows[i].locked) return;"), "locked rows ignore edits");
         assert!(html.contains("EDIT_ORIGINAL ? DEFAULT_BRANCH : ''"), "new rows take the previous branch");
         assert!(
