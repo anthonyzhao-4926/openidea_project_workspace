@@ -58,7 +58,7 @@ Projects 面板位于 OpenIDEA 左侧，打开后自动扫描 `~/code_project` �
 
 - `process:git`：调用本机 `git` 命令读取分支与远端信息、创建和移除 worktree / 分支，以及检查工作区中的仓库状态。不会修改或上传仓库远端内容。
 - `process:mkdir`：创建 `~/code_project/.project_workspaces/<工作区名>/.openidea` 等工作区目录（插件文件 API 只能写文件，不能创建目录）。
-- `process:rm`：在删除工作区或从工作区移除项目时，删除插件创建在 `~/code_project/.project_workspaces/` 下的 worktree / 工作区目录，删除前会请求用户确认，并校验路径位于该根目录内。
+- `process:rm`：在删除工作区或从工作区移除项目时，删除插件创建在 `~/code_project/.project_workspaces/<工作区>/<项目>` 下的 worktree / 工作区目录，删除前会请求用户确认，并校验路径确实属于该工作区；不会删除用户另行创建的 linked worktree，如果分支被其他 worktree 占用会保留并报告原因。
 - `storage`：保存手动添加的项目、工作区配置以及“添加项目提示”的关闭状态。
 - `fs.write:~/code_project/.project_workspaces`：写入工作区内的 `.openidea/workspace.json`，用于在 OpenIDEA 中打开整个工作区。
 - `fs.read:~/code_project`（可选）：扫描 `~/code_project` 下的一层项目目录。

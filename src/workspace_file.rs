@@ -27,26 +27,65 @@ struct Manifest {
     projects: Vec<String>,
 }
 
-/// Folder name derived from the workspace display name: path separators
-/// become `_` so the instance stays one directory under [`workspaces_root`].
+/// Validate one path component used as a directory name under a trusted root.
 ///
-/// [`workspaces_root`]: crate::settings::workspaces_root
-pub fn folder_name(name: &str) -> String {
-    name.trim().replace(['/', '\\', '\0'], "_")
+/// Workspace display names and project folder names are chosen by the user
+/// (or come from paths on disk), so they must never introduce path
+/// separators, traversal components, or control characters.
+pub fn safe_segment(raw: &str, what: &str) -> Result<String, Error> {
+    let segment = raw.trim();
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return Err(Error::Invalid(format!("{what} is not a valid folder name")));
+    }
+    if segment.contains(['/', '\\', '\0']) || segment.chars().any(|c| c.is_control()) {
+        return Err(Error::Invalid(format!(
+            "{what} must not contain path separators or control characters"
+        )));
+    }
+    Ok(segment.to_string())
 }
 
-/// Absolute workspace folder: `<workspaces_root>/<folder_name>`.
-pub fn workspace_dir(name: &str) -> String {
-    format!(
-        "{}/{}",
-        crate::settings::workspaces_root().trim_end_matches('/'),
-        folder_name(name)
-    )
+/// The one validated folder identifier used for a workspace's manifest and
+/// all of its worktrees.
+pub fn workspace_folder(name: &str) -> Result<String, Error> {
+    safe_segment(name, "workspace name")
+}
+
+/// The validated folder identifier used for a project's worktree.
+pub fn project_folder(project_path: &str) -> Result<String, Error> {
+    let base = crate::ui::basename(project_path.trim_end_matches('/'));
+    safe_segment(&base, "project folder name")
+}
+
+/// Whether `path` is strictly inside `root` and has no empty, `.` or `..`
+/// components after the root prefix.
+pub fn is_within(root: &str, path: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    let Some(rest) = path.strip_prefix(root).and_then(|r| r.strip_prefix('/')) else {
+        return false;
+    };
+    !rest.is_empty() && !rest.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+}
+
+/// Absolute workspace folder: `<workspaces_root>/<validated folder>`.
+pub fn workspace_dir(name: &str) -> Result<String, Error> {
+    workspace_dir_for_folder(&workspace_folder(name)?)
+}
+
+/// Absolute workspace folder for an already validated folder identifier.
+pub fn workspace_dir_for_folder(folder: &str) -> Result<String, Error> {
+    let folder = safe_segment(folder, "workspace folder")?;
+    let root = crate::settings::workspaces_root();
+    let dir = format!("{}/{}", root.trim_end_matches('/'), folder);
+    if !is_within(&root, &dir) {
+        return Err(Error::Invalid(format!("refusing workspace directory outside the root: {dir}")));
+    }
+    Ok(dir)
 }
 
 /// Absolute path of `.openidea/workspace.json` inside [`workspace_dir`].
-pub fn manifest_path(name: &str) -> String {
-    format!("{}/{}", workspace_dir(name), MANIFEST)
+pub fn manifest_path(name: &str) -> Result<String, Error> {
+    Ok(format!("{}/{}", workspace_dir(name)?, MANIFEST))
 }
 
 /// Directory OpenIdea should list for one entry: the worktree when the entry
@@ -63,11 +102,8 @@ pub fn entry_root(entry: &WorkspaceEntry) -> String {
 /// successful entry's open path. Overwrites an existing manifest so a retry
 /// or a later open can refresh the project list.
 pub fn write_manifest(name: &str, entries: &[WorkspaceEntry]) -> Result<(), Error> {
-    let folder = folder_name(name);
-    if folder.is_empty() || folder == "." || folder == ".." {
-        return Err(Error::Invalid("workspace name is not a usable folder name".into()));
-    }
-    let dir = workspace_dir(name);
+    let folder = workspace_folder(name)?;
+    let dir = workspace_dir_for_folder(&folder)?;
     mkdir_p(&format!("{dir}/.openidea"))?;
     let manifest = Manifest {
         version: 1,
@@ -75,7 +111,7 @@ pub fn write_manifest(name: &str, entries: &[WorkspaceEntry]) -> Result<(), Erro
         projects: entries.iter().map(entry_root).collect(),
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| Error::Failed(e.to_string()))?;
-    host::fs::write_file(&manifest_path(name), &format!("{json}\n"))
+    host::fs::write_file(&manifest_path(name)?, &format!("{json}\n"))
 }
 
 /// Remove the workspace folder (manifest + leftover files) after its
@@ -84,14 +120,10 @@ pub fn write_manifest(name: &str, entries: &[WorkspaceEntry]) -> Result<(), Erro
 ///
 /// [`workspaces_root`]: crate::settings::workspaces_root
 pub fn remove_workspace_dir(name: &str) -> Result<(), Error> {
-    let folder = folder_name(name);
-    if folder.is_empty() || folder == "." || folder == ".." {
-        return Err(Error::Invalid("refusing to remove workspace folder".into()));
-    }
+    let folder = workspace_folder(name)?;
+    let dir = workspace_dir_for_folder(&folder)?;
     let root = crate::settings::workspaces_root();
-    let dir = workspace_dir(name);
-    let prefix = format!("{}/", root.trim_end_matches('/'));
-    if dir == root.trim_end_matches('/') || !dir.starts_with(&prefix) {
+    if !is_within(&root, &dir) {
         return Err(Error::Invalid(format!("refusing to remove {dir}")));
     }
     let out = host::run_process("rm", &["-rf".into(), dir.clone()], None)?;
@@ -170,9 +202,25 @@ mod tests {
     }
 
     #[test]
-    fn folder_name_replaces_separators() {
-        assert_eq!(folder_name("  api/ws  "), "api_ws");
-        assert_eq!(folder_name(r"a\b"), "a_b");
+    fn workspace_folder_rejects_traversal_and_separators() {
+        assert!(workspace_folder("  api/ws  ").is_err());
+        assert!(workspace_folder(r"a\b").is_err());
+        assert!(workspace_folder("..").is_err());
+        assert!(workspace_folder(".").is_err());
+        assert!(workspace_folder("").is_err());
+        assert!(workspace_folder("ok\nname").is_err());
+        assert_eq!(workspace_folder("  api ws  ").unwrap(), "api ws");
+    }
+
+    #[test]
+    fn workspace_paths_stay_under_root() {
+        let root = crate::settings::workspaces_root();
+        let ws = workspace_dir("ws").unwrap();
+        assert!(is_within(&root, &ws));
+        assert!(is_within(&root, &manifest_path("ws").unwrap()));
+        assert!(!is_within(&root, &format!("{root}/../outside")));
+        assert!(!is_within(&root, &format!("{root}/ws/../other")));
+        assert!(!is_within(&root, &root));
     }
 
     #[test]
@@ -188,7 +236,7 @@ mod tests {
         // version 1, display name, absolute project paths.
         let _m = install("ws");
         write_manifest("ws", &[wt("/r/a", "ws/a"), open_entry("/r/b")]).unwrap();
-        let text = host::fs::read_file(&manifest_path("ws")).unwrap();
+        let text = host::fs::read_file(&manifest_path("ws").unwrap()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["version"], 1);
         assert_eq!(v["name"], "ws");
@@ -213,7 +261,7 @@ mod tests {
         remove_workspace_dir("ws").unwrap();
         let runs = _m.process_runs();
         let rm = runs.iter().find(|r| r.program == "rm").unwrap();
-        assert_eq!(rm.args, vec!["-rf", &workspace_dir("ws")]);
+        assert_eq!(rm.args, vec!["-rf", &workspace_dir("ws").unwrap()]);
     }
 
     #[test]
@@ -221,6 +269,7 @@ mod tests {
         let _m = install("ws");
         assert!(remove_workspace_dir("").is_err());
         assert!(remove_workspace_dir("..").is_err());
+        assert!(remove_workspace_dir("../outside").is_err());
         assert!(_m.process_runs().is_empty());
     }
 }

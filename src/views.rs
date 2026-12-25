@@ -153,12 +153,14 @@ fn handle_dialog_event(main: &mut crate::Main, view: &str, event: ViewEvent) -> 
                         host::post_view_message(view, &dialog_init_payload(main, None).to_string())?;
                     }
                     ui::Message::Create { name, open, entries } => {
+                        let entries = resolve_dialog_entries(None, entries);
                         create_workspace(main, name, open, entries)?;
                         // The projects pane still shows the pre-create list
                         // until the host re-renders it from the new state.
                         host::refresh_view(VIEW_ID);
                     }
                     ui::Message::Update { original_name, name, open, entries } => {
+                        let entries = resolve_dialog_entries(Some(&original_name), entries);
                         update_workspace(main, original_name, name, open, entries)?;
                         host::refresh_view(VIEW_ID);
                     }
@@ -257,6 +259,38 @@ fn dialog_init_payload(main: &crate::Main, select: Option<&str>) -> serde_json::
     payload
 }
 
+/// Resolve dialog entries against the plugin's known project list.
+///
+/// The page submits project paths; only paths that match a currently known
+/// project (scanned, manually added, or already in the edited workspace) are
+/// accepted, and the project folder name always comes from the known list —
+/// never from the page payload. Unknown paths are ignored before any Git or
+/// filesystem work runs.
+fn resolve_dialog_entries(original_name: Option<&str>, entries: Vec<CreateEntry>) -> Vec<CreateEntry> {
+    let (projects, _failures) = all_projects();
+    let mut known: std::collections::HashMap<String, String> = projects
+        .into_iter()
+        .filter_map(|p| workspace_file::project_folder(&p.path).ok().map(|name| (p.path, name)))
+        .collect();
+    if let Some(name) = original_name {
+        if let Some(ws) = store::load_workspaces().into_iter().find(|w| w.name == name) {
+            for entry in ws.entries {
+                if let Ok(folder) = workspace_file::project_folder(&entry.project_path) {
+                    known.entry(entry.project_path).or_insert(folder);
+                }
+            }
+        }
+    }
+    entries
+        .into_iter()
+        .filter_map(|mut ce| {
+            let folder = known.get(&ce.path)?;
+            ce.name = folder.clone();
+            Some(ce)
+        })
+        .collect()
+}
+
 fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error> {
     match msg {
         ui::Message::Refresh => {
@@ -334,8 +368,10 @@ fn open_workspace(name: String) {
         return;
     };
     if workspace_file::write_manifest(&ws.name, &ws.entries).is_ok() {
-        let _ = host::open_project(&workspace_file::workspace_dir(&ws.name), true);
-        return;
+        if let Ok(dir) = workspace_file::workspace_dir(&ws.name) {
+            let _ = host::open_project(&dir, true);
+            return;
+        }
     }
     for e in &ws.entries {
         let dir = workspace_file::entry_root(e);
@@ -381,13 +417,24 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
     let total = ws.entries.len() as u32;
     let mut failures = Vec::new();
     let mut all_ok = true;
+    let ws_folder = match workspace_file::workspace_folder(&ws.name) {
+        Ok(folder) => folder,
+        Err(err) => {
+            failures.push((ws.name.clone(), err.to_string()));
+            all_ok = false;
+            String::new()
+        }
+    };
     for (i, e) in ws.entries.iter().enumerate() {
         if task.is_cancelled() {
             all_ok = false;
             break;
         }
         task.report(i as u32, Some(total), Some(&e.project_path));
-        if let Err(err) = crate::git::delete(e, &e.project_path, &task) {
+        if ws_folder.is_empty() {
+            break;
+        }
+        if let Err(err) = crate::git::delete(e, &e.project_path, &ws_folder, &task) {
             if matches!(err, Error::Cancelled) {
                 all_ok = false;
                 break;
@@ -398,7 +445,10 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
     }
     if all_ok {
         if let Err(rm_err) = workspace_file::remove_workspace_dir(&name) {
-            failures.push((workspace_file::workspace_dir(&name), rm_err.to_string()));
+            failures.push((
+                workspace_file::workspace_dir(&name).unwrap_or_else(|_| format!("workspace '{name}'")),
+                rm_err.to_string(),
+            ));
             all_ok = false;
         }
     }
@@ -445,9 +495,22 @@ fn notify_delete_result(name: &str, failures: &[(String, String)]) {
 /// resolved the branch starts from local HEAD instead. Open-mode entries run
 /// no git at all.
 fn create_workspace(main: &mut crate::Main, name: String, open: bool, entries: Vec<CreateEntry>) -> Result<(), Error> {
+    let name = name.trim().to_string();
     if name.is_empty() || entries.is_empty() {
         return Ok(());
     }
+    let ws_folder = match workspace_file::workspace_folder(&name) {
+        Ok(folder) => folder,
+        Err(err) => {
+            host::notify(
+                openidea_plugin::NotificationLevel::Warning,
+                "Project Workspace",
+                &format!("Cannot create workspace '{name}': {err}"),
+            );
+            main.state = refresh_state();
+            return Ok(());
+        }
+    };
     let task = host::begin_task("Creating workspace", true);
     let mut ok_entries = Vec::new();
     let mut failures = Vec::new();
@@ -457,7 +520,7 @@ fn create_workspace(main: &mut crate::Main, name: String, open: bool, entries: V
             break;
         }
         task.report(i as u32, Some(total), Some(&ce.name));
-        match apply_dialog_entry(&name, ce, &task) {
+        match apply_dialog_entry(&ws_folder, ce, &task) {
             Ok(entry) => ok_entries.push(entry),
             Err(Error::Cancelled) => break,
             Err(e) => failures.push((ce.name.clone(), e.to_string())),
@@ -470,7 +533,7 @@ fn create_workspace(main: &mut crate::Main, name: String, open: bool, entries: V
 
 /// Turn one dialog row into a persisted entry, running git for worktree mode.
 fn apply_dialog_entry(
-    ws_name: &str,
+    ws_folder: &str,
     ce: &CreateEntry,
     task: &host::Task,
 ) -> Result<crate::model::WorkspaceEntry, Error> {
@@ -479,7 +542,11 @@ fn apply_dialog_entry(
     }
     let mut ce = ce.clone();
     ce.branch = ce.branch.trim().to_string();
-    let entry = ce.to_entry(ws_name);
+    let entry = ce.to_entry(ws_folder)?;
+    if let Some(rel) = entry.worktree_dir.as_deref() {
+        // Verify containment and ownership before Git sees the destination.
+        crate::git::recorded_worktree_abs(rel, &entry.project_path, ws_folder)?;
+    }
     // `origin/<default>` matters only for a brand-new branch; other shapes
     // start from whatever git picks by itself.
     let base = if entry.create_branch {
@@ -533,14 +600,14 @@ fn keep_existing_branch(old: &crate::model::WorkspaceEntry, ce: &CreateEntry) ->
     next
 }
 
-/// True when this worktree lives under `<workspaces_root>/<ws_name>/…` and
+/// True when this worktree lives under `<workspaces_root>/<ws_folder>/…` and
 /// should move with a workspace rename. Legacy bare dirs beside the project
 /// stay where they were created.
-fn worktree_follows_workspace(entry: &crate::model::WorkspaceEntry, ws_name: &str) -> bool {
+fn worktree_follows_workspace(entry: &crate::model::WorkspaceEntry, ws_folder: &str) -> bool {
     entry
         .worktree_dir
         .as_deref()
-        .is_some_and(|dir| dir == ws_name || dir.starts_with(&format!("{ws_name}/")))
+        .is_some_and(|dir| dir == ws_folder || dir.starts_with(&format!("{ws_folder}/")))
 }
 
 /// Apply dialog edits to a saved workspace: drop removed rows (and their
@@ -558,6 +625,30 @@ fn update_workspace(
     if original_name.is_empty() || name.is_empty() || entries.is_empty() {
         return Ok(());
     }
+    let old_folder = match workspace_file::workspace_folder(&original_name) {
+        Ok(folder) => folder,
+        Err(err) => {
+            host::notify(
+                openidea_plugin::NotificationLevel::Warning,
+                "Project Workspace",
+                &format!("Cannot update workspace '{original_name}': {err}"),
+            );
+            main.state = refresh_state();
+            return Ok(());
+        }
+    };
+    let new_folder = match workspace_file::workspace_folder(&name) {
+        Ok(folder) => folder,
+        Err(err) => {
+            host::notify(
+                openidea_plugin::NotificationLevel::Warning,
+                "Project Workspace",
+                &format!("Cannot rename workspace to '{name}': {err}"),
+            );
+            main.state = refresh_state();
+            return Ok(());
+        }
+    };
     let mut all = store::load_workspaces();
     let Some(old) = all.iter().find(|w| w.name == original_name).cloned() else {
         return Ok(());
@@ -588,7 +679,7 @@ fn update_workspace(
             .find(|ce| ce.path == old_entry.project_path)
             .map(|ce| keep_existing_branch(old_entry, ce));
         match wanted {
-            None => match crate::git::delete(old_entry, &old_entry.project_path, &task) {
+            None => match crate::git::delete(old_entry, &old_entry.project_path, &old_folder, &task) {
                 Ok(()) => {}
                 Err(Error::Cancelled) => {
                     next_entries.push(old_entry.clone());
@@ -602,8 +693,8 @@ fn update_workspace(
             Some(ce) if entry_matches_dialog(old_entry, &ce) => {
                 next_entries.push(old_entry.clone());
             }
-            Some(ce) => match crate::git::delete(old_entry, &old_entry.project_path, &task) {
-                Ok(()) => match apply_dialog_entry(&original_name, &ce, &task) {
+            Some(ce) => match crate::git::delete(old_entry, &old_entry.project_path, &old_folder, &task) {
+                Ok(()) => match apply_dialog_entry(&old_folder, &ce, &task) {
                     Ok(entry) => next_entries.push(entry),
                     Err(Error::Cancelled) => break,
                     Err(e) => failures.push((ce.name.clone(), e.to_string())),
@@ -629,7 +720,7 @@ fn update_workspace(
         }
         task.report(step, Some(total), Some(&ce.name));
         step += 1;
-        match apply_dialog_entry(&original_name, ce, &task) {
+        match apply_dialog_entry(&old_folder, ce, &task) {
             Ok(entry) => next_entries.push(entry),
             Err(Error::Cancelled) => break,
             Err(e) => failures.push((ce.name.clone(), e.to_string())),
@@ -638,7 +729,7 @@ fn update_workspace(
 
     let mut final_name = original_name.clone();
     if name != original_name && !task.is_cancelled() {
-        match rename_workspace_worktrees(&original_name, &name, &mut next_entries, &task) {
+        match rename_workspace_worktrees(&old_folder, &new_folder, &mut next_entries, &task) {
             Ok(()) => final_name = name.clone(),
             Err(e) => failures.push((name.clone(), e.to_string())),
         }
@@ -674,16 +765,22 @@ fn update_workspace(
         }
     };
     if final_name != original_name {
-        let leftover = next_entries.iter().any(|e| worktree_follows_workspace(e, &original_name));
+        let leftover = next_entries.iter().any(|e| worktree_follows_workspace(e, &old_folder));
         if !leftover {
             if let Err(rm_err) = workspace_file::remove_workspace_dir(&original_name) {
-                failures.push((workspace_file::workspace_dir(&original_name), rm_err.to_string()));
+                failures.push((
+                    workspace_file::workspace_dir(&original_name)
+                        .unwrap_or_else(|_| format!("workspace '{original_name}'")),
+                    rm_err.to_string(),
+                ));
             }
         }
     }
     if open {
         if wrote_manifest {
-            let _ = host::open_project(&workspace_file::workspace_dir(&final_name), true);
+            if let Ok(dir) = workspace_file::workspace_dir(&final_name) {
+                let _ = host::open_project(&dir, true);
+            }
         } else {
             for e in &next_entries {
                 let _ = host::open_project(&workspace_file::entry_root(e), true);
@@ -717,24 +814,30 @@ fn update_workspace(
 /// new one, then rewrite those entries' `worktree_dir`. On any failure,
 /// previously moved trees are moved back and the original name is kept.
 fn rename_workspace_worktrees(
-    old_name: &str,
-    new_name: &str,
+    old_folder: &str,
+    new_folder: &str,
     entries: &mut [crate::model::WorkspaceEntry],
     task: &host::Task,
 ) -> Result<(), Error> {
-    let new_dir = workspace_file::workspace_dir(new_name);
-    let mkdir = host::run_process("mkdir", &["-p".into(), new_dir], None)?;
+    let new_dir = workspace_file::workspace_dir_for_folder(new_folder)?;
+    let mkdir = host::run_process("mkdir", &["-p".into(), new_dir.clone()], None)?;
     if mkdir.status != Some(0) {
-        return Err(Error::Failed(format!("mkdir -p for workspace '{new_name}' failed")));
+        return Err(Error::Failed(format!("mkdir -p for workspace '{new_folder}' failed")));
     }
     let mut moved: Vec<(usize, String, String)> = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
-        if !worktree_follows_workspace(entry, old_name) {
+        if !worktree_follows_workspace(entry, old_folder) {
             continue;
         }
-        let from = workspace_file::entry_root(entry);
-        let project = ui::basename(&entry.project_path);
-        let to = format!("{}/{}", workspace_file::workspace_dir(new_name), project);
+        let Some(rel) = entry.worktree_dir.as_deref() else {
+            continue;
+        };
+        let from = crate::git::recorded_worktree_abs(rel, &entry.project_path, old_folder)?;
+        let project = workspace_file::project_folder(&entry.project_path)?;
+        let to = format!("{}/{}", new_dir.trim_end_matches('/'), project);
+        if !workspace_file::is_within(&new_dir, &to) {
+            return Err(Error::Invalid(format!("refusing worktree move outside the workspace: {to}")));
+        }
         if let Err(e) = crate::git::move_worktree(&entry.project_path, &from, &to, task) {
             for (j, old_path, new_path) in moved.iter().rev() {
                 let _ = crate::git::move_worktree(&entries[*j].project_path, new_path, old_path, task);
@@ -744,8 +847,8 @@ fn rename_workspace_worktrees(
         moved.push((i, from, to));
     }
     for (i, _, _) in &moved {
-        let project = ui::basename(&entries[*i].project_path);
-        entries[*i].worktree_dir = Some(format!("{new_name}/{project}"));
+        let project = workspace_file::project_folder(&entries[*i].project_path)?;
+        entries[*i].worktree_dir = Some(format!("{new_folder}/{project}"));
     }
     Ok(())
 }
@@ -783,7 +886,9 @@ fn persist_and_notify(
             // project in one window. Fall back to per-entry opens when the
             // manifest could not be written.
             if wrote_manifest {
-                let _ = host::open_project(&workspace_file::workspace_dir(name), true);
+                if let Ok(dir) = workspace_file::workspace_dir(name) {
+                    let _ = host::open_project(&dir, true);
+                }
             } else {
                 for e in &ws.entries {
                     let _ = host::open_project(&workspace_file::entry_root(e), true);
@@ -912,8 +1017,14 @@ mod tests {
     }
 
     fn read_manifest(ws_name: &str) -> serde_json::Value {
-        let text = host::fs::read_file(&crate::workspace_file::manifest_path(ws_name)).unwrap();
+        let text = host::fs::read_file(&crate::workspace_file::manifest_path(ws_name).unwrap()).unwrap();
         serde_json::from_str(&text).unwrap()
+    }
+
+    fn known_projects(paths: &[&str]) {
+        for path in paths {
+            crate::manual::add_manual_project(path).unwrap();
+        }
     }
 
     #[test]
@@ -1069,6 +1180,7 @@ mod tests {
         // Two worktree entries: each runs fetch (ignored result), resolves
         // origin/main, then `worktree add -b <branch> <dir> origin/main`.
         let _m = install_workspace_host("ws");
+        known_projects(&["/r/a", "/r/b"]);
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
             Ok(openidea_plugin::ProcessOutput {
@@ -1123,6 +1235,7 @@ mod tests {
         // "保存并打开": open the OpenIdea workspace folder once, so every
         // linked project loads in that window.
         let _m = install_workspace_host("ws");
+        known_projects(&["/r/a", "/r/b"]);
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
             Ok(openidea_plugin::ProcessOutput {
@@ -1137,7 +1250,7 @@ mod tests {
             {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
         main.handle(DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
         let opened = _m.opened_projects();
-        let expected_dir = crate::workspace_file::workspace_dir("ws");
+        let expected_dir = crate::workspace_file::workspace_dir("ws").unwrap();
         assert_eq!(opened.len(), 1, "the workspace folder opens once");
         assert_eq!(opened[0].0, expected_dir);
         assert!(opened[0].1, "workspace opens in a new window");
@@ -1157,6 +1270,7 @@ mod tests {
         // (the dialog disables its buttons, so this only guards a buggy page);
         // open-mode rows in the same payload still work.
         let _m = install_workspace_host("ws");
+        known_projects(&["/r/a", "/r/b"]);
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
         });
@@ -1180,6 +1294,7 @@ mod tests {
         // fetch and symbolic-ref both fail: the branch starts from local HEAD
         // (no start-point argument).
         let _m = install_workspace_host("ws");
+        known_projects(&["/r/a"]);
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(1), stdout: String::new(), stderr: "no remote".into() })
         });
@@ -1195,6 +1310,7 @@ mod tests {
     #[test]
     fn dialog_create_failure_persists_nothing_and_warns() {
         let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
+        known_projects(&["/r/a", "/r/b"]);
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(1), stdout: String::new(), stderr: "worktree exists".into() })
         });
@@ -1216,6 +1332,59 @@ mod tests {
         main.handle(DIALOG_ID, ViewEvent::Message(r#"{"t":"create","name":"","entries":[]}"#.into()), &_m.invocation()).unwrap();
         assert!(_m.process_runs().is_empty());
         assert!(_m.notifications().is_empty());
+    }
+
+    #[test]
+    fn dialog_create_only_accepts_known_projects_and_uses_known_names() {
+        // Unknown paths from the page are ignored, and the worktree folder
+        // name comes from the plugin's known project list even if the page
+        // sends a traversal name.
+        let _m = install_workspace_host("ws");
+        known_projects(&["/r/a"]);
+        git_ok(&_m);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"create","name":"ws","open":false,"entries":[
+            {"path":"/r/a","name":"../../evil","worktree":true,"branch":"a-ws"},
+            {"path":"/etc/passwd","name":"passwd","worktree":true,"branch":"evil"}]}"#;
+        main.handle(DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let adds: Vec<_> = _m.process_runs().into_iter().filter(|r| r.args.contains(&"add".to_string())).collect();
+        assert_eq!(adds.len(), 1, "unknown project path is ignored");
+        let expected_dir = format!("{}/ws/a", crate::settings::workspaces_root());
+        assert_eq!(adds[0].args, vec!["-C", "/r/a", "worktree", "add", "-b", "a-ws", &expected_dir, "origin/main"]);
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 1);
+        assert_eq!(workspaces[0].entries[0].worktree_dir.as_deref(), Some("ws/a"));
+    }
+
+    #[test]
+    fn dialog_create_rejects_traversal_workspace_name() {
+        let _m = install_workspace_host("ws");
+        known_projects(&["/r/a"]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"create","name":"../escape","open":false,"entries":[
+            {"path":"/r/a","name":"a","worktree":true,"branch":"a-ws"}]}"#;
+        main.handle(DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        assert!(_m.process_runs().is_empty(), "invalid workspace name must not run Git");
+        assert!(crate::store::load_workspaces().is_empty());
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+    }
+
+    #[test]
+    fn dialog_update_rejects_traversal_rename() {
+        let _m = install_workspace_host("ws");
+        git_ok(&_m);
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"../escape","open":false,"entries":[
+            {"path":"/r/a","name":"a","worktree":true,"branch":"a-ws"}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        assert!(!_m.process_runs().iter().any(|r| r.program == "git"), "invalid rename must not run Git");
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].name, "ws");
+        assert_eq!(workspaces[0].entries[0].worktree_dir.as_deref(), Some("ws/a"));
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
     }
 
     #[test]
@@ -1313,6 +1482,7 @@ mod tests {
     #[test]
     fn dialog_update_adds_new_worktree_and_keeps_unchanged() {
         let _m = install_workspace_host("ws");
+        known_projects(&["/r/b"]);
         git_ok(&_m);
         seed_workspace(
             "ws",
@@ -1342,6 +1512,7 @@ mod tests {
         // the update payload is ignored (saved branch wins, no git work), while
         // a newly added project keeps its own branch.
         let _m = install_workspace_host("ws");
+        known_projects(&["/r/b"]);
         git_ok(&_m);
         seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws")]);
         let mut main = crate::Main::default();
@@ -1735,7 +1906,7 @@ mod tests {
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-open","name":"ws1"}"#.into()), &inv).unwrap();
         let opened = _m.opened_projects();
         assert_eq!(opened.len(), 1);
-        assert_eq!(opened[0].0, crate::workspace_file::workspace_dir("ws1"));
+        assert_eq!(opened[0].0, crate::workspace_file::workspace_dir("ws1").unwrap());
         assert!(opened[0].1);
         let manifest = read_manifest("ws1");
         assert_eq!(manifest["version"], 1);
@@ -1766,7 +1937,7 @@ mod tests {
     fn ws_delete_confirm_false_runs_no_git_and_keeps_record() {
         // User declines the confirm dialog: no git runs, record stays.
         let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
-        seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws")]);
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws")]);
         let inv = _m.invocation();
         let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(None); // confirm → false
@@ -1784,7 +1955,7 @@ mod tests {
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
         });
-        seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws"), open_entry("/r/b")]);
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws"), open_entry("/r/b")]);
         let inv = _m.invocation();
         let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(Some(&[])); // confirm → true
@@ -1793,11 +1964,12 @@ mod tests {
         let removes: Vec<_> = runs.iter().filter(|r| r.args.contains(&"remove".to_string())).collect();
         let branches: Vec<_> = runs.iter().filter(|r| r.args.contains(&"branch".to_string())).collect();
         assert_eq!(removes.len(), 1, "only the worktree entry removes");
-        assert_eq!(removes[0].args, vec!["-C", "/r/a", "worktree", "remove", "--force", "/r/a-ws1"]);
+        let owned = format!("{}/ws1/a", crate::settings::workspaces_root());
+        assert_eq!(removes[0].args, vec!["-C", "/r/a", "worktree", "remove", "--force", &owned]);
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].args, vec!["-C", "/r/a", "branch", "-D", "a-ws"]);
         assert!(
-            runs.iter().any(|r| r.program == "rm" && r.args == vec!["-rf", &crate::workspace_file::workspace_dir("ws1")]),
+            runs.iter().any(|r| r.program == "rm" && r.args == vec!["-rf", &crate::workspace_file::workspace_dir("ws1").unwrap()]),
             "workspace folder is removed after git cleanup"
         );
         assert!(crate::store::load_workspaces().is_empty(), "record removed");
@@ -1819,7 +1991,7 @@ mod tests {
                 stderr: if status == Some(1) { "fatal: permission denied".into() } else { String::new() },
             })
         });
-        seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws")]);
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws")]);
         let inv = _m.invocation();
         let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(Some(&[])); // confirm → true
@@ -1841,13 +2013,13 @@ mod tests {
                 Ok(openidea_plugin::ProcessOutput {
                     status: Some(128),
                     stdout: String::new(),
-                    stderr: "fatal: '/r/a-ws1' is not a working tree".into(),
+                    stderr: "fatal: not a working tree".into(),
                 })
             } else {
                 Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
             }
         });
-        seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws")]);
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws")]);
         let inv = _m.invocation();
         let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(Some(&[])); // confirm → true
@@ -1855,6 +2027,28 @@ mod tests {
         let runs = _m.process_runs();
         assert!(runs.iter().any(|r| r.args.contains(&"branch".to_string())), "branch -D still ran");
         assert!(crate::store::load_workspaces().is_empty(), "record removed");
+    }
+
+    #[test]
+    fn ws_delete_refuses_unowned_worktree() {
+        // A recorded path outside the workspace's own folder must not be
+        // removed; the workspace record is kept and a warning reports it.
+        let _m = install_workspace_host("ws1");
+        _m.on_process("git", |_, _| {
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        _m.answer_next_prompt(Some(&[])); // confirm → true
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
+        assert!(
+            !_m.process_runs().iter().any(|r| r.program == "git"),
+            "unowned recorded worktree must not reach Git"
+        );
+        assert_eq!(crate::store::load_workspaces().len(), 1, "record kept when cleanup is refused");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
     }
 
     #[test]

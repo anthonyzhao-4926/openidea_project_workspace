@@ -136,7 +136,7 @@ fn str_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Str
 /// `PM_DATA`, so the filter input keeps its focus and the tree never
 /// flickers on expand/collapse.
 fn head() -> &'static str {
-    r#"<style>
+    r##"<style>
 *{box-sizing:border-box;font-family:var(--openidea-font-ui,system-ui,-apple-system,sans-serif);font-size:var(--openidea-font-size,13px)}
 body{margin:0;padding:6px}
 .pm-tbtn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border:none;background:transparent;color:var(--openidea-fg-muted,#888);border-radius:var(--openidea-radius-control,6px);cursor:pointer}
@@ -183,7 +183,7 @@ var ICO_REFRESH='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stro
 var ICO_PLUS='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v10M3 8h10"/></svg>';
 var ICO_EDIT='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M11.2 2.8 13.2 4.8 6.2 11.8H4.2v-2z"/><path d="M9.8 4.2 11.8 6.2"/></svg>';
 var PM_DATA={workspaces:[],projects:[],showPath:false};
-var PM_OPEN={};               // workspace name → expanded (page-local, not persisted)
+var PM_OPEN={};               // workspace index → expanded (page-local, not persisted)
 var PM_SHOW_PATH=false;       // project rows show the full path after the name
 function pmSetData(d){PM_DATA=d;PM_OPEN={};PM_SHOW_PATH=!!d.showPath;pmRender();}
 function pmTogglePath(){PM_SHOW_PATH=!PM_SHOW_PATH;pm("show-path",{on:PM_SHOW_PATH});pmRender();}
@@ -192,53 +192,73 @@ function pmRender(){
   var fOn=f.length>0;
   var html="";
   var wsHtml="",wsCount=0;
-  PM_DATA.workspaces.forEach(function(ws){
+  PM_DATA.workspaces.forEach(function(ws,wi){
     var nameHit=!fOn||ws.name.toLowerCase().includes(f);
     var kids=ws.children.filter(function(k){return !fOn||nameHit||k.toLowerCase().includes(f);});
     if(fOn&&!nameHit&&kids.length===0)return;
     wsCount++;
-    var open=fOn||!!PM_OPEN[ws.name];
-    wsHtml+='<div class="pm-row pm-child click" onclick="pm(\'ws-open\',{name:\''+pmJs(ws.name)+'\'})" title="打开工作区">'
-      +'<button class="pm-chev" onclick="event.stopPropagation();pmToggle(\''+pmJs(ws.name)+'\')">'+(open?"▾":"▸")+'</button>'
+    var open=fOn||!!PM_OPEN[wi];
+    wsHtml+='<div class="pm-row pm-child click" data-act="ws-open" data-i="'+wi+'" title="打开工作区">'
+      +'<button type="button" class="pm-chev" data-act="ws-toggle" data-i="'+wi+'">'+(open?"▾":"▸")+'</button>'
       +'<span class="pm-ico pm-ws-ico">'+ICO_STACK+'</span>'
       +'<span class="pm-name">'+pmEsc(ws.name)+'</span>'
-      +'<button class="pm-edit" title="编辑工作区" onclick="event.stopPropagation();pm(\'ws-edit\',{name:\''+pmJs(ws.name)+'\'})">'+ICO_EDIT+'</button>'
-      +'<button class="pm-del" title="删除工作区（删除 worktree 文件夹及创建的分支）" onclick="event.stopPropagation();pm(\'ws-delete\',{name:\''+pmJs(ws.name)+'\'})">'+ICO_TRASH+'</button>'
+      +'<button type="button" class="pm-edit" title="编辑工作区" data-act="ws-edit" data-i="'+wi+'">'+ICO_EDIT+'</button>'
+      +'<button type="button" class="pm-del" title="删除工作区（删除 worktree 文件夹及创建的分支）" data-act="ws-delete" data-i="'+wi+'">'+ICO_TRASH+'</button>'
       +'</div>';
     // Children are always rendered (hidden when collapsed), so toggling only
     // flips display — no DOM rebuild, no flicker.
-    wsHtml+='<div class="pm-kids" id="pm-kids-'+pmAttr(ws.name)+'" style="display:'+(open?"block":"none")+'">'
+    wsHtml+='<div class="pm-kids" id="pm-kids-'+wi+'" style="display:'+(open?"block":"none")+'">'
       +kids.map(function(k){return '<div class="pm-row pm-child2"><span class="pm-ico">'+ICO_FOLDER+'</span><span class="pm-name">'+pmEsc(k)+'</span></div>';}).join("")
       +'</div>';
   });
-  html+='<div class="pm-group">Workspaces<span class="btns"><button class="pm-tbtn" title="New Workspace" onclick="pm(\'new-workspace\')">'+ICO_STACK+'</button></span></div>'+wsHtml;
+  html+='<div class="pm-group">Workspaces<span class="btns"><button type="button" class="pm-tbtn" title="New Workspace" data-act="new-workspace">'+ICO_STACK+'</button></span></div>'+wsHtml;
   var projHtml="";
-  var projects=PM_DATA.projects.filter(function(p){return !fOn||p.path.toLowerCase().includes(f);});
-  projects.forEach(function(p){
+  var projects=PM_DATA.projects.map(function(p,i){return {p:p,i:i};}).filter(function(x){return !fOn||x.p.path.toLowerCase().includes(f);});
+  projects.forEach(function(x){
+    var p=x.p, pi=x.i;
     var path=p.path;
     var name=path.split("/").pop();
-    projHtml+='<div class="pm-row pm-child click'+(PM_SHOW_PATH?' with-path':'')+'" onclick="pm(\'open\',{path:\''+pmJs(path)+'\'})" title="'+pmEsc(path)+'">'
+    projHtml+='<div class="pm-row pm-child click'+(PM_SHOW_PATH?' with-path':'')+'" data-act="open" data-i="'+pi+'" title="'+pmEsc(path)+'">'
       +'<span class="pm-ico">'+ICO_FOLDER+'</span><span class="pm-name">'+pmEsc(name)+'</span>'
       +(PM_SHOW_PATH?'<span class="pm-path">'+pmEsc(path)+'</span>':'')
-      +(p.removable?'<button class="pm-del always" title="从列表移除" onclick="event.stopPropagation();pm(\'remove\',{path:\''+pmJs(path)+'\'})">'+ICO_TRASH+'</button>':'')
+      +(p.removable?'<button type="button" class="pm-del always" title="从列表移除" data-act="remove" data-i="'+pi+'">'+ICO_TRASH+'</button>':'')
       +'</div>';
   });
-  html+='<div class="pm-sep"></div><div class="pm-group">Projects<span class="btns"><button class="pm-switch'+(PM_SHOW_PATH?' on':'')+'" role="switch" aria-checked="'+(PM_SHOW_PATH?'true':'false')+'" title="显示项目路径" onclick="event.stopPropagation();pmTogglePath()"><span class="knob"></span></button><button class="pm-tbtn" title="Refresh" onclick="pm(\'refresh\')">'+ICO_REFRESH+'</button><button class="pm-tbtn" title="Add Project" onclick="pm(\'add\')">'+ICO_PLUS+'</button></span></div>'+projHtml;
+  html+='<div class="pm-sep"></div><div class="pm-group">Projects<span class="btns"><button type="button" class="pm-switch'+(PM_SHOW_PATH?' on':'')+'" role="switch" aria-checked="'+(PM_SHOW_PATH?'true':'false')+'" title="显示项目路径" data-act="toggle-path"><span class="knob"></span></button><button type="button" class="pm-tbtn" title="Refresh" data-act="refresh">'+ICO_REFRESH+'</button><button type="button" class="pm-tbtn" title="Add Project" data-act="add">'+ICO_PLUS+'</button></span></div>'+projHtml;
   if(fOn&&wsCount===0&&projects.length===0)html+='<div class="pm-empty">No matches.</div>';
-  document.getElementById("pm-list").innerHTML=html;
+  var list=document.getElementById("pm-list");
+  list.innerHTML=html;
+  list.onclick=pmClick;
 }
-function pmToggle(name){
-  var kids=document.getElementById("pm-kids-"+pmAttr(name));
+function pmClick(ev){
+  var el=ev.target&&ev.target.closest?ev.target.closest("[data-act]"):null;
+  if(!el||!el.closest("#pm-list"))return;
+  var act=el.getAttribute("data-act");
+  var i=el.hasAttribute("data-i")?parseInt(el.getAttribute("data-i"),10):-1;
+  var ws=i>=0?PM_DATA.workspaces[i]:null;
+  var proj=i>=0?PM_DATA.projects[i]:null;
+  if(act==="ws-toggle"){pmToggle(i);return;}
+  if(act==="ws-open"&&ws){pm("ws-open",{name:ws.name});return;}
+  if(act==="ws-edit"&&ws){pm("ws-edit",{name:ws.name});return;}
+  if(act==="ws-delete"&&ws){pm("ws-delete",{name:ws.name});return;}
+  if(act==="open"&&proj){pm("open",{path:proj.path});return;}
+  if(act==="remove"&&proj){pm("remove",{path:proj.path});return;}
+  if(act==="toggle-path"){pmTogglePath();return;}
+  if(act==="refresh"){pm("refresh");return;}
+  if(act==="add"){pm("add");return;}
+  if(act==="new-workspace"){pm("new-workspace");return;}
+}
+function pmToggle(i){
+  var kids=document.getElementById("pm-kids-"+i);
+  if(!kids)return;
   var chev=kids.previousElementSibling.querySelector(".pm-chev");
-  var open=PM_OPEN[name]=!PM_OPEN[name];
+  var open=PM_OPEN[i]=!PM_OPEN[i];
   kids.style.display=open?"block":"none";
-  chev.textContent=open?"▾":"▸";
+  if(chev)chev.textContent=open?"▾":"▸";
 }
 function pmEsc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
-function pmAttr(s){return String(s).replace(/[^a-zA-Z0-9_-]/g,function(c){return "x"+c.charCodeAt(0).toString(16);});}
-function pmJs(s){return String(s).replace(/\\/g,"\\\\").replace(/'/g,"\\'");}
 </script>
-"#
+"##
 }
 
 /// Render the projects view: a shared filter box and an empty list container.
@@ -279,8 +299,22 @@ pub fn render_projects_html(
 
     format!(
         "{}<div class=\"pm-filter\"><svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><circle cx=\"7\" cy=\"7\" r=\"4.5\"/><path d=\"M10.5 10.5 14 14\"/></svg><input id=\"pm-filter\" placeholder=\"Filter workspaces & projects…\" oninput=\"pmRender()\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"/></div><div id=\"pm-list\"></div><script>pmSetData({});pmRender()</script>",
-        head(), data
+        head(),
+        script_json(&data)
     )
+}
+
+/// JSON embedded in a `<script>` tag: `<`, `>` and `&` are escaped so a
+/// folder name containing `</script>` or HTML entities cannot break out of
+/// the script element.
+fn script_json(value: &serde_json::Value) -> String {
+    value
+        .to_string()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 /// `basename` of a path (last segment), for display-only workspace children.
@@ -396,12 +430,14 @@ mod tests {
         assert!(!html.contains("pm-toolbar"), "no top toolbar");
         assert!(!html.contains("pm-spacer"), "no spacer");
         assert!(!html.contains("class=\"ct\""), "no count badges");
-        // 按钮由 JS 模板携带(title + onclick)。JS 模板里单引号转义为 \',
-        // 所以断言匹配转义后的形式。
-        assert!(html.contains("pm(\\'refresh\\')"), "refresh handler in JS");
-        assert!(html.contains("pm(\\'add\\')"), "add handler in JS");
-        assert!(html.contains("pm(\\'new-workspace\\')"), "new-workspace handler in JS");
-        assert!(html.contains("pm(\\'ws-edit\\'"), "workspace rows post an edit message");
+        // Buttons carry data-act attributes; a delegated click handler reads
+        // them and dispatches messages with values from PM_DATA, never from
+        // inline JavaScript in attributes.
+        assert!(html.contains("data-act=\"refresh\""), "refresh action in JS");
+        assert!(html.contains("data-act=\"add\""), "add action in JS");
+        assert!(html.contains("data-act=\"new-workspace\""), "new-workspace action in JS");
+        assert!(html.contains("data-act=\"ws-edit\""), "workspace rows post an edit message");
+        assert!(!html.contains("onclick=\""), "no inline click handlers with embedded paths/names");
         assert!(html.contains("编辑工作区"), "edit button title on workspace rows");
         assert!(html.contains("pm-sep"), "divider between Workspaces and Projects");
         assert!(!html.contains("pm-badge"), "no project-count badge on workspace rows");
@@ -435,7 +471,7 @@ mod tests {
         assert!(html.contains("oninput=\"pmRender()\""), "filter renders locally, no message");
         assert!(html.contains("pmToggle("), "expand/collapse is page-local");
         assert!(!html.contains("ws-expand"), "no expand round-trip");
-        assert!(html.contains("pm(\\'remove\\'"), "manual rows post a remove message");
+        assert!(html.contains("data-act=\"remove\""), "manual rows post a remove message");
     }
 
     #[test]
@@ -489,11 +525,12 @@ mod tests {
         let html = include_str!("../web/create_workspace.html");
         assert!(html.contains("存量项目分支名不可修改"), "locked branch tooltip");
         assert!(html.contains("const locked = !!r.locked;"), "rows know whether they are locked");
-        assert!(html.contains("off ? 'disabled' : ''"), "open rows disable the branch input");
-        assert!(html.contains("locked ? 'readonly aria-readonly=\"true\"' : ''"), "existing branches stay visible but read-only");
-        assert!(html.contains("value=\"${esc(r.branch)}\""), "locked rows still render their saved branch name");
+        assert!(html.contains("input.disabled = off;"), "open rows disable the branch input");
+        assert!(html.contains("input.readOnly = true;"), "existing branches stay visible but read-only");
+        assert!(html.contains("input.setAttribute('aria-readonly', 'true')"), "aria-readonly marks locked branches");
+        assert!(html.contains("input.value = r.branch;"), "locked rows still render their saved branch name");
         assert!(html.contains("if (rows[i].locked) return;"), "locked rows ignore edits");
-        assert!(html.contains("${locked ? 'disabled' : ''}"), "locked rows cannot toggle worktree mode");
+        assert!(html.contains("mode.disabled = locked;"), "locked rows cannot toggle worktree mode");
         assert!(html.contains("已填写新分支名，不可切换模式"), "locked mode button tooltip");
         assert!(html.contains("EDIT_ORIGINAL ? DEFAULT_BRANCH : ''"), "new rows take the previous branch");
         assert!(
@@ -503,5 +540,22 @@ mod tests {
         assert!(html.contains("r.worktree && !r.locked"), "batch apply skips locked rows");
         assert!(html.contains("batch.readOnly = true;"), "batch branch input is read-only in edit mode");
         assert!(html.contains("document.getElementById('batchApplyBtn').disabled = true;"), "batch apply is disabled in edit mode");
+        assert!(!html.contains("onclick=\"pick("), "project paths are not interpolated into inline handlers");
+        assert!(html.contains("addEventListener('click', () => pick(p.path))"), "project rows bind click listeners");
+        assert!(html.contains("row.addEventListener('click', () => pick(p.path))"), "workspace rows bind click listeners");
+        assert!(html.contains("textContent = p.name"), "project names are rendered as text");
+    }
+
+    #[test]
+    fn projects_page_data_escapes_script_breaking_names() {
+        // A folder name containing `</script>` must stay inside the JSON
+        // string in the page script.
+        let p = Project {
+            path: "/r/</script><script>alert(1)</script>".into(),
+            name: "x".into(),
+        };
+        let html = render_projects_html(&[], &[p], &std::collections::HashSet::new(), false);
+        assert!(html.contains("\\u003c/script\\u003e"), "angle brackets are escaped in embedded JSON");
+        assert!(!html.contains("</script><script>alert(1)"), "no script tag breakout");
     }
 }
