@@ -51,6 +51,13 @@ pub fn workspace_folder(name: &str) -> Result<String, Error> {
     safe_segment(name, "workspace name")
 }
 
+/// Key used to detect directory aliases on case-insensitive filesystems.
+/// Workspace folder identifiers are compared case-insensitively so two
+/// records cannot share the same directory by differing only in case.
+pub fn folder_key(folder: &str) -> String {
+    folder.to_lowercase()
+}
+
 /// The validated folder identifier used for a project's worktree.
 pub fn project_folder(project_path: &str) -> Result<String, Error> {
     let base = crate::ui::basename(project_path.trim_end_matches('/'));
@@ -68,6 +75,7 @@ pub fn is_within(root: &str, path: &str) -> bool {
 }
 
 /// Absolute workspace folder: `<workspaces_root>/<validated folder>`.
+#[cfg(test)]
 pub fn workspace_dir(name: &str) -> Result<String, Error> {
     workspace_dir_for_folder(&workspace_folder(name)?)
 }
@@ -83,9 +91,15 @@ pub fn workspace_dir_for_folder(folder: &str) -> Result<String, Error> {
     Ok(dir)
 }
 
+/// Absolute path of `.openidea/workspace.json` inside a workspace folder.
+pub fn manifest_path_for_folder(folder: &str) -> Result<String, Error> {
+    Ok(format!("{}/{}", workspace_dir_for_folder(folder)?, MANIFEST))
+}
+
 /// Absolute path of `.openidea/workspace.json` inside [`workspace_dir`].
+#[cfg(test)]
 pub fn manifest_path(name: &str) -> Result<String, Error> {
-    Ok(format!("{}/{}", workspace_dir(name)?, MANIFEST))
+    manifest_path_for_folder(&workspace_folder(name)?)
 }
 
 /// Directory OpenIdea should list for one entry: the worktree when the entry
@@ -98,45 +112,52 @@ pub fn entry_root(entry: &WorkspaceEntry) -> String {
         .unwrap_or_else(|| entry.project_path.clone())
 }
 
-/// Create `<workspace>/.openidea/` and write `workspace.json` listing every
-/// successful entry's open path. Overwrites an existing manifest so a retry
-/// or a later open can refresh the project list.
-pub fn write_manifest(name: &str, entries: &[WorkspaceEntry]) -> Result<(), Error> {
-    let folder = workspace_folder(name)?;
+/// Create `<folder>/.openidea/` and write `workspace.json` listing every
+/// successful entry's open path. `display_name` is the user-visible workspace
+/// name; the path comes from the persistent `folder` identifier. Overwrites an
+/// existing manifest so a retry or a later open can refresh the project list.
+pub fn write_manifest(folder: &str, display_name: &str, entries: &[WorkspaceEntry]) -> Result<(), Error> {
+    let folder = safe_segment(folder, "workspace folder")?;
     let dir = workspace_dir_for_folder(&folder)?;
     mkdir_p(&format!("{dir}/.openidea"))?;
     let manifest = Manifest {
         version: 1,
-        name: name.trim().to_string(),
+        name: display_name.trim().to_string(),
         projects: entries.iter().map(entry_root).collect(),
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| Error::Failed(e.to_string()))?;
-    host::fs::write_file(&manifest_path(name)?, &format!("{json}\n"))
+    host::fs::write_file(&manifest_path_for_folder(&folder)?, &format!("{json}\n"))
 }
 
-/// Remove the workspace folder (manifest + leftover files) after its
-/// worktrees have been taken down. Missing folder is success. The path must
-/// sit strictly under [`workspaces_root`] so a bad name cannot wipe the root.
+/// Remove only the plugin-owned manifest and then the `.openidea` and
+/// workspace directories if they are empty. Missing paths are success. This
+/// never deletes recursively: any worktree or file not already removed is
+/// left in place, and a shared/non-empty workspace directory is preserved.
 ///
 /// [`workspaces_root`]: crate::settings::workspaces_root
-pub fn remove_workspace_dir(name: &str) -> Result<(), Error> {
-    let folder = workspace_folder(name)?;
+pub fn remove_workspace_files(folder: &str) -> Result<(), Error> {
+    let folder = safe_segment(folder, "workspace folder")?;
     let dir = workspace_dir_for_folder(&folder)?;
     let root = crate::settings::workspaces_root();
     if !is_within(&root, &dir) {
         return Err(Error::Invalid(format!("refusing to remove {dir}")));
     }
-    let out = host::run_process("rm", &["-rf".into(), dir.clone()], None)?;
-    if out.status == Some(0) {
-        Ok(())
-    } else {
+    let manifest = manifest_path_for_folder(&folder)?;
+    let out = host::run_process("rm", &["-f".into(), manifest], None)?;
+    if out.status != Some(0) {
         let stderr = out.stderr.trim();
-        Err(Error::Failed(if stderr.is_empty() {
-            format!("rm -rf {dir} failed (status {:?})", out.status)
+        return Err(Error::Failed(if stderr.is_empty() {
+            format!("rm -f {folder}/{MANIFEST} failed (status {:?})", out.status)
         } else {
             stderr.to_string()
-        }))
+        }));
     }
+    // `rm -d` only removes an empty directory. Non-empty directories (for
+    // example a directory shared by another record or one holding unrelated
+    // files) are intentionally left in place.
+    let _ = host::run_process("rm", &["-d".into(), format!("{dir}/.openidea")], None)?;
+    let _ = host::run_process("rm", &["-d".into(), dir], None)?;
+    Ok(())
 }
 
 /// `mkdir -p <path>`. The plugin fs API can write files but cannot create
@@ -234,9 +255,9 @@ mod tests {
     fn write_manifest_matches_openidea_workspace_json() {
         // Same shape as File › New Workspace and the Desktop example:
         // version 1, display name, absolute project paths.
-        let _m = install("ws");
-        write_manifest("ws", &[wt("/r/a", "ws/a"), open_entry("/r/b")]).unwrap();
-        let text = host::fs::read_file(&manifest_path("ws").unwrap()).unwrap();
+        let _m = install("ws-folder");
+        write_manifest("ws-folder", "ws", &[wt("/r/a", "ws/a"), open_entry("/r/b")]).unwrap();
+        let text = host::fs::read_file(&manifest_path_for_folder("ws-folder").unwrap()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["version"], 1);
         assert_eq!(v["name"], "ws");
@@ -244,32 +265,52 @@ mod tests {
         let wt_dir = format!("{}/ws/a", crate::settings::workspaces_root());
         assert_eq!(projects, vec![wt_dir.as_str(), "/r/b"]);
         let mkdirs = _m.process_runs();
-        assert!(mkdirs.iter().any(|r| r.program == "mkdir" && r.args.iter().any(|a| a.ends_with("/ws/.openidea"))));
+        assert!(
+            mkdirs.iter().any(|r| r.program == "mkdir" && r.args.iter().any(|a| a.ends_with("/ws-folder/.openidea")))
+        );
+        assert!(manifest_path_for_folder("ws-folder").unwrap().contains("/ws-folder/"));
     }
 
     #[test]
     fn write_manifest_rejects_dot_names() {
         let _m = install("ws");
-        assert!(write_manifest("..", &[]).is_err());
-        assert!(write_manifest(".", &[]).is_err());
-        assert!(write_manifest("   ", &[]).is_err());
+        assert!(write_manifest("..", "display", &[]).is_err());
+        assert!(write_manifest(".", "display", &[]).is_err());
+        assert!(write_manifest("   ", "display", &[]).is_err());
     }
 
     #[test]
-    fn remove_workspace_dir_runs_rm_rf_under_root() {
+    fn remove_workspace_files_only_removes_manifest_and_empty_dirs() {
         let _m = install("ws");
-        remove_workspace_dir("ws").unwrap();
+        remove_workspace_files("ws").unwrap();
         let runs = _m.process_runs();
-        let rm = runs.iter().find(|r| r.program == "rm").unwrap();
-        assert_eq!(rm.args, vec!["-rf", &workspace_dir("ws").unwrap()]);
+        let rms: Vec<_> = runs.iter().filter(|r| r.program == "rm").map(|r| r.args.clone()).collect();
+        let dir = workspace_dir("ws").unwrap();
+        assert_eq!(
+            rms,
+            vec![
+                vec!["-f".to_string(), format!("{dir}/{MANIFEST}")],
+                vec!["-d".to_string(), format!("{dir}/.openidea")],
+                vec!["-d".to_string(), dir],
+            ],
+            "only the owned manifest and empty dirs are removed; no recursive rm"
+        );
+        assert!(!rms.iter().any(|args| args.contains(&"-rf".to_string()) || args.contains(&"-r".to_string())));
     }
 
     #[test]
-    fn remove_workspace_dir_refuses_empty_name() {
+    fn remove_workspace_files_refuses_empty_name() {
         let _m = install("ws");
-        assert!(remove_workspace_dir("").is_err());
-        assert!(remove_workspace_dir("..").is_err());
-        assert!(remove_workspace_dir("../outside").is_err());
+        assert!(remove_workspace_files("").is_err());
+        assert!(remove_workspace_files("..").is_err());
+        assert!(remove_workspace_files("../outside").is_err());
         assert!(_m.process_runs().is_empty());
+    }
+
+    #[test]
+    fn folder_key_folds_case_for_collision_checks() {
+        assert_eq!(folder_key("Foo"), folder_key("foo"));
+        assert_eq!(folder_key("FOO"), folder_key("foo"));
+        assert_ne!(folder_key("foo"), folder_key("bar"));
     }
 }

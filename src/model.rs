@@ -28,10 +28,27 @@ pub struct WorkspaceEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub name: String,
+    /// Persistent directory identifier under the workspaces root. It is chosen
+    /// once when the workspace is created and does not change when the
+    /// workspace is renamed. Empty on records saved by older versions; those
+    /// fall back to the validated workspace name.
+    #[serde(default)]
+    pub folder: String,
     /// Unix seconds. Set by the caller (passed in, since the SDK forbids
     /// `SystemTime::now()` in WASM — the build host stamps it).
     pub created_at: u64,
     pub entries: Vec<WorkspaceEntry>,
+}
+
+impl Workspace {
+    /// The validated directory identifier for this workspace.
+    pub fn effective_folder(&self) -> Result<String, Error> {
+        if self.folder.trim().is_empty() {
+            crate::workspace_file::workspace_folder(&self.name)
+        } else {
+            crate::workspace_file::safe_segment(&self.folder, "workspace folder")
+        }
+    }
 }
 
 /// One row of the create-workspace dialog payload, posted by the dialog page
@@ -134,5 +151,15 @@ mod tests {
         assert!(ce("../../evil", true, "b").to_entry("ws").is_err());
         assert!(ce("a/b", true, "b").to_entry("ws").is_err());
         assert!(ce("a", true, "b").to_entry("../ws").is_err());
+    }
+
+    #[test]
+    fn workspace_effective_folder_falls_back_for_legacy_records() {
+        let legacy = Workspace { name: "ws".into(), folder: String::new(), created_at: 0, entries: vec![] };
+        assert_eq!(legacy.effective_folder().unwrap(), "ws");
+        let renamed = Workspace { name: "new name".into(), folder: "ws".into(), created_at: 0, entries: vec![] };
+        assert_eq!(renamed.effective_folder().unwrap(), "ws");
+        let invalid = Workspace { name: "ws".into(), folder: "../escape".into(), created_at: 0, entries: vec![] };
+        assert!(invalid.effective_folder().is_err());
     }
 }

@@ -458,6 +458,7 @@ mod tests {
         // container; the tree itself is built by pmRender() from PM_DATA.
         let ws = Workspace {
             name: "ws1".into(),
+            folder: "ws1".into(),
             created_at: 0,
             entries: vec![WorkspaceEntry { project_path: "/r/a".into(), worktree_dir: None, branch: None, create_branch: false }],
         };
