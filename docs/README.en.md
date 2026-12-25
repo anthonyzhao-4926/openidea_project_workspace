@@ -64,7 +64,7 @@ The plugin requests only the capabilities needed for the features above. The hig
 
 - `process:git`: runs the local `git` command to read branches and remotes, create and remove worktrees and branches, and inspect repositories in a workspace. It does not modify or push to remotes.
 - `process:mkdir`: creates workspace directories such as `~/code_project/.project_workspaces/<workspace>/.openidea` (the plugin filesystem API can write files but cannot create directories).
-- `process:rm`: removes plugin-created worktrees and workspace directories under `~/code_project/.project_workspaces/` when a workspace is deleted or a project is removed from a workspace. Destructive removals require user confirmation and paths are checked to stay under that root.
+- `process:rm`: removes plugin-created worktrees and workspace directories under `~/code_project/.project_workspaces/<workspace>/<project>` when a workspace is deleted or a project is removed from a workspace. Destructive removals require user confirmation and are limited to paths owned by that workspace; linked worktrees created separately are left in place, and a branch still checked out elsewhere is reported instead of being force-removed.
 - `storage`: persists manually added projects, workspace settings, and the dismissed state of the add-project hint.
 - `fs.write:~/code_project/.project_workspaces`: writes `.openidea/workspace.json` inside a workspace so OpenIDEA can open the whole workspace at once.
 - `fs.read:~/code_project` (optional): scans one level of project directories under `~/code_project`.

@@ -1,4 +1,5 @@
 use crate::model::WorkspaceEntry;
+use crate::workspace_file;
 use openidea_plugin::{Error, host};
 
 /// A resolved git action for one workspace entry.
@@ -81,6 +82,41 @@ pub fn worktree_dir_abs(rel: &str, project_path: &str) -> String {
             format!("{}/{}", parent.trim_end_matches('/'), rel)
         }
     }
+}
+
+/// Absolute path of the worktree the plugin creates for `project_path` in
+/// `workspace_folder`: `<workspaces_root>/<workspace_folder>/<project_folder>`.
+/// Both segments are validated and the result is checked to stay under the
+/// workspaces root before any filesystem or Git operation.
+pub fn owned_worktree_abs(workspace_folder: &str, project_path: &str) -> Result<String, Error> {
+    let ws = workspace_file::safe_segment(workspace_folder, "workspace folder")?;
+    let project = workspace_file::project_folder(project_path)?;
+    let root = crate::settings::workspaces_root();
+    let abs = format!("{}/{}/{}", root.trim_end_matches('/'), ws, project);
+    if !workspace_file::is_within(&root, &abs) {
+        return Err(Error::Invalid(format!("worktree path escapes the workspaces root: {abs}")));
+    }
+    Ok(abs)
+}
+
+/// Resolve a *recorded* `worktree_dir` only when it is exactly the worktree
+/// owned by `workspace_folder` for `project_path`. Anything else (an absolute
+/// path, a traversal attempt, or a worktree belonging to another workspace)
+/// is refused before Git touches it.
+pub fn recorded_worktree_abs(
+    rel: &str,
+    project_path: &str,
+    workspace_folder: &str,
+) -> Result<String, Error> {
+    let ws = workspace_file::safe_segment(workspace_folder, "workspace folder")?;
+    let project = workspace_file::project_folder(project_path)?;
+    let expected_rel = format!("{ws}/{project}");
+    if rel != expected_rel {
+        return Err(Error::Invalid(format!(
+            "refusing worktree '{rel}' that is not owned by workspace '{ws}'"
+        )));
+    }
+    owned_worktree_abs(&ws, project_path)
 }
 
 /// Best-effort: refresh `origin` and resolve the remote's default branch as
@@ -167,6 +203,10 @@ pub fn move_worktree(project_path: &str, from: &str, to: &str, task: &host::Task
 /// created its branch (create_branch). An open-mode entry has no artifacts
 /// and returns `Ok(())` without running git.
 ///
+/// The recorded worktree must be the exact path owned by
+/// `workspace_folder` for `project_path`; any other recorded path is refused
+/// without running Git.
+///
 /// A `worktree remove` whose stderr says the path is not a working tree
 /// counts as success — the folder was already gone (deleted by hand, or the
 /// project moved). Any other non-zero status fails so the caller keeps the
@@ -178,9 +218,14 @@ pub fn move_worktree(project_path: &str, from: &str, to: &str, task: &host::Task
 /// worktree, that worktree is the real on-disk location (for example a
 /// leftover created while `~` was left unexpanded) and is removed before
 /// retrying `-D`. The main working tree is never removed.
-pub fn delete(entry: &WorkspaceEntry, project_path: &str, task: &host::Task) -> Result<(), Error> {
+pub fn delete(
+    entry: &WorkspaceEntry,
+    project_path: &str,
+    workspace_folder: &str,
+    task: &host::Task,
+) -> Result<(), Error> {
     if let Some(rel) = &entry.worktree_dir {
-        let abs = worktree_dir_abs(rel, project_path);
+        let abs = recorded_worktree_abs(rel, project_path, workspace_folder)?;
         remove_worktree(project_path, &abs, task)?;
         if entry.create_branch {
             if let Some(b) = &entry.branch {
@@ -226,8 +271,9 @@ fn branch_missing(stderr: &str) -> bool {
 }
 
 /// `git branch -D <branch>`. A missing branch counts as success. When git
-/// refuses because a linked worktree still holds the branch, remove that
-/// worktree and retry once.
+/// refuses because another linked worktree still holds the branch, leave
+/// that worktree in place (it is not necessarily owned by this workspace)
+/// and report why the branch could not be removed.
 fn delete_created_branch(project_path: &str, branch: &str, task: &host::Task) -> Result<(), Error> {
     let out = run_args(project_path, &["branch".into(), "-D".into(), branch.into()], task, false)?;
     if out.status == Some(0) {
@@ -238,22 +284,11 @@ fn delete_created_branch(project_path: &str, branch: &str, task: &host::Task) ->
         return Ok(());
     }
     if raw.to_lowercase().contains("used by worktree") {
-        if let Some(actual) = linked_worktree_for_branch(project_path, branch, task)? {
-            remove_worktree(project_path, &actual, task)?;
-            let retry = run_args(project_path, &["branch".into(), "-D".into(), branch.into()], task, false)?;
-            if retry.status == Some(0) {
-                return Ok(());
-            }
-            let retry_raw = retry.stderr.trim();
-            if branch_missing(retry_raw) {
-                return Ok(());
-            }
-            return Err(Error::Failed(if retry_raw.is_empty() {
-                format!("git branch -D {branch} failed (status {:?})", retry.status)
-            } else {
-                retry_raw.to_string()
-            }));
-        }
+        let actual = linked_worktree_for_branch(project_path, branch, task)?;
+        let detail = actual.map(|p| format!(" at {p}")).unwrap_or_default();
+        return Err(Error::Failed(format!(
+            "branch '{branch}' is checked out in another worktree{detail}; left that worktree in place. Remove it or switch its branch, then retry."
+        )));
     }
     Err(Error::Failed(if raw.is_empty() {
         format!("git branch -D {branch} failed (status {:?})", out.status)
@@ -425,7 +460,7 @@ mod tests {
         // git at the entry's repo. The mock records cwd as None and args as
         // ["-C", project_path, ...plan_args].
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
-        _m.on_process("git", |args, _| {
+        _m.on_process("git", move |args, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: args.join(" "), stderr: String::new() })
         });
         let task = openidea_plugin::host::begin_task("t", false);
@@ -534,6 +569,10 @@ mod tests {
         openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() }
     }
 
+    fn owned_ws_a() -> String {
+        format!("{}/ws/a", crate::settings::workspaces_root())
+    }
+
     #[test]
     fn delete_worktree_entry_runs_remove_then_branch_d() {
         // Worktree entry with a created branch: worktree remove --force, then
@@ -541,11 +580,11 @@ mod tests {
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
         _m.on_process("git", |args, _| Ok(ok_git(&args.join(" "))));
         let task = openidea_plugin::host::begin_task("t", false);
-        let e = delete_entry(Some("a-ws1"), Some("feat/x"), true);
-        delete(&e, "/p/a", &task).unwrap();
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].args, vec!["-C", "/p/a", "worktree", "remove", "--force", "/p/a-ws1"]);
+        assert_eq!(runs[0].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned_ws_a()]);
         assert_eq!(runs[1].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
     }
 
@@ -556,7 +595,7 @@ mod tests {
         _m.on_process("git", |args, _| Ok(ok_git(&args.join(" "))));
         let task = openidea_plugin::host::begin_task("t", false);
         let e = delete_entry(None, None, false);
-        delete(&e, "/p/a", &task).unwrap();
+        delete(&e, "/p/a", "ws", &task).unwrap();
         assert!(_m.process_runs().is_empty());
     }
 
@@ -567,8 +606,8 @@ mod tests {
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
         _m.on_process("git", |args, _| Ok(ok_git(&args.join(" "))));
         let task = openidea_plugin::host::begin_task("t", false);
-        let e = delete_entry(Some("a-ws1"), Some("main"), false);
-        delete(&e, "/p/a", &task).unwrap();
+        let e = delete_entry(Some("ws/a"), Some("main"), false);
+        delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
         assert_eq!(runs.len(), 1);
         assert!(runs[0].args.contains(&"remove".to_string()));
@@ -581,21 +620,22 @@ mod tests {
         // already gone — success, and the branch (created with -b) still gets
         // deleted.
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
-        _m.on_process("git", |args, _| {
+        let owned = owned_ws_a();
+        _m.on_process("git", move |args, _| {
             let joined = args.join(" ");
             if joined.contains("worktree remove") {
                 Ok(openidea_plugin::ProcessOutput {
                     status: Some(128),
                     stdout: String::new(),
-                    stderr: "fatal: '/p/a-ws1' does not exist".into(),
+                    stderr: format!("fatal: '{owned}' does not exist"),
                 })
             } else {
                 Ok(ok_git(&joined))
             }
         });
         let task = openidea_plugin::host::begin_task("t", false);
-        let e = delete_entry(Some("a-ws1"), Some("feat/x"), true);
-        delete(&e, "/p/a", &task).unwrap();
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
         assert_eq!(runs.len(), 2, "branch -D still ran after the tolerated removal");
     }
@@ -620,7 +660,7 @@ mod tests {
         });
         let task = openidea_plugin::host::begin_task("t", false);
         let e = delete_entry(Some("ws/a"), Some("feature/ai_tool"), true);
-        delete(&e, "/p/a", &task).unwrap();
+        delete(&e, "/p/a", "ws", &task).unwrap();
     }
 
     #[test]
@@ -641,10 +681,24 @@ mod tests {
             }
         });
         let task = openidea_plugin::host::begin_task("t", false);
-        let e = delete_entry(Some("a-ws1"), Some("feat/x"), true);
-        let err = delete(&e, "/p/a", &task).unwrap_err();
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let err = delete(&e, "/p/a", "ws", &task).unwrap_err();
         assert!(matches!(err, Error::Failed(m) if m.contains("permission denied")));
         assert!(!_m.process_runs().iter().any(|r| r.args.contains(&"branch".to_string())));
+    }
+
+    #[test]
+    fn delete_refuses_worktree_outside_workspace() {
+        // A recorded worktree that escapes the workspace folder or points to
+        // an absolute path is refused before any Git command runs.
+        for rel in ["../outside", "/abs/path", "other/a", "ws/../a", "ws/a/b"] {
+            let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+            _m.on_process("git", |args, _| Ok(ok_git(&args.join(" "))));
+            let task = openidea_plugin::host::begin_task("t", false);
+            let e = delete_entry(Some(rel), Some("feat/x"), true);
+            assert!(delete(&e, "/p/a", "ws", &task).is_err(), "{rel} should be refused");
+            assert!(_m.process_runs().is_empty(), "{rel} must not run Git");
+        }
     }
 
     #[test]
@@ -666,33 +720,22 @@ branch refs/heads/feat/x
     }
 
     #[test]
-    fn delete_removes_misplaced_worktree_holding_the_branch() {
-        // Resolved path is gone, but the branch is still checked out in a
-        // leftover worktree (e.g. created while `~` was unexpanded). Delete
-        // finds that worktree, removes it, then drops the branch.
+    fn delete_leaves_separate_worktree_holding_the_branch() {
+        // The branch is checked out in another linked worktree not owned by
+        // this workspace. Deletion must leave that worktree untouched and
+        // report why the branch could not be removed.
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
-        let leftover = "/p/a/~/code_project/.project_workspaces/ws1/a";
-        let branch_d_calls = std::sync::atomic::AtomicU32::new(0);
+        let leftover = "/elsewhere/separate-worktree";
         _m.on_process("git", move |args, _| {
             let joined = args.join(" ");
-            if joined.contains("worktree remove") && joined.contains("/p/a-ws1") {
-                Ok(openidea_plugin::ProcessOutput {
-                    status: Some(128),
-                    stdout: String::new(),
-                    stderr: "fatal: '/p/a-ws1' is not a working tree".into(),
-                })
+            if joined.contains("worktree remove") {
+                Ok(ok_git(&joined))
             } else if joined.contains("branch -D") {
-                // First -D fails while the leftover worktree still holds the branch.
-                let n = branch_d_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                if n == 1 {
-                    Ok(openidea_plugin::ProcessOutput {
-                        status: Some(1),
-                        stdout: String::new(),
-                        stderr: format!("error: cannot delete branch 'feat/x' used by worktree at '{leftover}'"),
-                    })
-                } else {
-                    Ok(ok_git(&joined))
-                }
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("error: cannot delete branch 'feat/x' used by worktree at '{leftover}'"),
+                })
             } else if joined.contains("worktree list") {
                 Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -706,14 +749,18 @@ branch refs/heads/feat/x
             }
         });
         let task = openidea_plugin::host::begin_task("t", false);
-        let e = delete_entry(Some("a-ws1"), Some("feat/x"), true);
-        delete(&e, "/p/a", &task).unwrap();
-        let runs = _m.process_runs();
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let err = delete(&e, "/p/a", "ws", &task).unwrap_err();
         assert!(
-            runs.iter().any(|r| r.args.contains(&leftover.to_string())),
-            "the leftover worktree path is removed"
+            matches!(&err, Error::Failed(m) if m.contains("checked out in another worktree") && m.contains(leftover)),
+            "unexpected error: {err}"
         );
-        let branch_d: Vec<_> = runs.iter().filter(|r| r.args.contains(&"-D".to_string())).collect();
-        assert_eq!(branch_d.len(), 2, "branch -D retried after the leftover worktree was removed");
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&leftover.to_string())), "separate worktree is left in place");
+        assert_eq!(
+            runs.iter().filter(|r| r.args.contains(&"-D".to_string())).count(),
+            1,
+            "branch -D is not retried after refusing to remove another worktree"
+        );
     }
 }

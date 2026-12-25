@@ -184,57 +184,111 @@ let DEFAULT_BRANCH = '';      // edit mode: previous new branch name, prefilled 
 
 function wsName() { return document.getElementById('name').value.trim(); }
 function q() { return document.getElementById('q').value.trim().toLowerCase(); }
-function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function nameValid(name) {
+  return !!name && name !== '.' && name !== '..' && !/[\/\\\u0000-\u001f]/.test(name);
+}
 
 function render() {
   const f = q();
   // 左栏保留全部项目；已选中的显示填充勾选状态，再点一次取消勾选。
+  const availEl = document.getElementById('avail');
+  availEl.textContent = '';
   const avail = PROJECTS.filter(p => !f || p.name.toLowerCase().includes(f));
-  document.getElementById('avail').innerHTML = avail.map(p => {
-    const checked = rows.some(r => r.path === p.path);
-    return `<div class="pitem${checked ? ' checked' : ''}" onclick="pick('${esc(p.path)}')" title="${checked ? '取消勾选（从工作区移除）' : '勾选加入工作区'}">
-       <span class="chk">✓</span><span class="nm">${esc(p.name)}</span>
-     </div>`;
-  }).join('') || '<div class="empty">No projects.</div>';
+  if (avail.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No projects.';
+    availEl.appendChild(empty);
+  } else {
+    for (const p of avail) {
+      const checked = rows.some(r => r.path === p.path);
+      const row = document.createElement('div');
+      row.className = 'pitem' + (checked ? ' checked' : '');
+      row.title = checked ? '取消勾选（从工作区移除）' : '勾选加入工作区';
+      row.addEventListener('click', () => pick(p.path));
+      const chk = document.createElement('span');
+      chk.className = 'chk';
+      chk.textContent = '✓';
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = p.name;
+      row.append(chk, nm);
+      availEl.appendChild(row);
+    }
+  }
   document.getElementById('availCount').textContent = avail.length;
 
-  const sel = document.getElementById('sel');
-  sel.innerHTML = rows.length === 0
-    ? '<div class="empty">勾选左侧项目，立即加入工作区。</div>'
-    : rows.map((r, i) => {
-        const off = !r.worktree;
-        const locked = !!r.locked;
-        const modeIcon = off ? ICO_FOLDER : ICO_BRANCH;
-        const modeTitle = locked
+  const selEl = document.getElementById('sel');
+  selEl.textContent = '';
+  if (rows.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = '勾选左侧项目，立即加入工作区。';
+    selEl.appendChild(empty);
+  } else {
+    rows.forEach((r, i) => {
+      const off = !r.worktree;
+      const locked = !!r.locked;
+      const row = document.createElement('div');
+      row.className = 'ritem' + (off ? ' off' : '');
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = r.name;
+      nm.title = r.name;
+      const mode = document.createElement('button');
+      mode.type = 'button';
+      mode.className = 'mode' + (off ? '' : ' on');
+      mode.title = locked
           ? '当前：创建 worktree + 新分支（已填写新分支名，不可切换模式）'
           : off
             ? '当前：直接打开原项目（点击改为创建 worktree + 新分支）'
             : '当前：创建 worktree + 新分支（从远端主分支；点击改为直接打开）';
-        const branchTitle = locked ? '存量项目分支名不可修改' : '';
-        return `<div class="ritem${off ? ' off' : ''}">
-          <span class="nm" title="${esc(r.name)}">${esc(r.name)}</span>
-          <button class="mode${off ? '' : ' on'}" title="${modeTitle}" ${locked ? 'disabled' : ''} onclick="toggleMode(${i})">${modeIcon}</button>
-          <input class="branch${locked ? ' locked' : ''}" value="${esc(r.branch)}" placeholder="新分支名（必填）"
-                 ${off ? 'disabled' : ''} ${locked ? 'readonly aria-readonly="true"' : ''} title="${branchTitle}"
-                 autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
-                 oninput="setBranch(${i}, this.value)" />
-          <button class="rm" title="取消勾选" onclick="pick('${esc(r.path)}')">✕</button>
-        </div>`;
-      }).join('');
+      mode.disabled = locked;
+      mode.innerHTML = off ? ICO_FOLDER : ICO_BRANCH;
+      mode.addEventListener('click', () => toggleMode(i));
+      const input = document.createElement('input');
+      input.className = 'branch' + (locked ? ' locked' : '');
+      input.value = r.branch;
+      input.placeholder = '新分支名（必填）';
+      input.disabled = off;
+      if (locked) {
+        input.readOnly = true;
+        input.setAttribute('aria-readonly', 'true');
+        input.title = '存量项目分支名不可修改';
+      }
+      input.autocomplete = 'off';
+      input.autocorrect = 'off';
+      input.autocapitalize = 'none';
+      input.spellcheck = false;
+      input.addEventListener('input', e => setBranch(i, e.target.value));
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'rm';
+      rm.title = '取消勾选';
+      rm.textContent = '✕';
+      rm.addEventListener('click', () => pick(r.path));
+      row.append(nm, mode, input, rm);
+      selEl.appendChild(row);
+    });
+  }
   document.getElementById('selCount').textContent = rows.length;
   sync();
 }
 
 function sync() {
   // worktree 行的分支名必填：空分支、空工作区名、重名或没有项目都禁用两个按钮。
+  const name = wsName();
+  const badName = !nameValid(name);
   const badBranch = rows.some(r => r.worktree && !r.branch.trim());
-  const dup = WS_NAMES.some(n => n === wsName());
-  document.getElementById('saveBtn').disabled = rows.length === 0 || !wsName() || badBranch || dup;
-  document.getElementById('saveOpenBtn').disabled = rows.length === 0 || !wsName() || badBranch || dup;
+  const dup = WS_NAMES.some(n => n === name);
+  const blocked = rows.length === 0 || badName || badBranch || dup;
+  document.getElementById('saveBtn').disabled = blocked;
+  document.getElementById('saveOpenBtn').disabled = blocked;
   const nwt = rows.filter(r => r.worktree).length;
   let s = rows.length === 0 ? '' :
     `${rows.length} 个项目：${nwt} 个将创建 worktree（从远端主分支切新分支），${rows.length - nwt} 个直接打开`;
-  if (!wsName()) s += (s ? '；' : '') + '工作区名不能为空';
+  if (!name) s += (s ? '；' : '') + '工作区名不能为空';
+  else if (badName) s += (s ? '；' : '') + '工作区名不能包含路径分隔符、控制字符或以 . / .. 命名';
   if (badBranch) s += '；worktree 行的分支名不能为空';
   if (dup) s += '；工作区名已存在，请换个名字';
   document.getElementById('summary').textContent = s;
@@ -290,7 +344,7 @@ function selectPath(path) {
 // 标题栏 ✕ / Escape 只是关闭，什么都不保存。
 function save(open) {
   const name = wsName();
-  if (rows.length === 0 || !name) return;
+  if (rows.length === 0 || !nameValid(name)) return;
   if (rows.some(r => r.worktree && !r.branch.trim())) return;
   if (WS_NAMES.some(n => n === name)) return;   // duplicate name: buttons are already disabled
   const payload = {

@@ -1,3 +1,4 @@
+use openidea_plugin::Error;
 use serde::{Deserialize, Serialize};
 
 /// A folder scanned as a project.
@@ -65,22 +66,29 @@ impl CreateEntry {
     /// `create_branch` is always true in worktree mode; an empty `branch` is a
     /// dialog bug — [`crate::views::create_workspace`] rejects empty-branch
     /// worktree rows as failures before reaching here.
-    pub fn to_entry(&self, ws_name: &str) -> WorkspaceEntry {
+    pub fn to_entry(&self, ws_folder: &str) -> Result<WorkspaceEntry, Error> {
         if !self.worktree {
-            return WorkspaceEntry {
+            return Ok(WorkspaceEntry {
                 project_path: self.path.clone(),
                 worktree_dir: None,
                 branch: None,
                 create_branch: false,
-            };
+            });
         }
-        let dir = format!("{}/{}", ws_name, self.name);
-        WorkspaceEntry {
+        let ws = crate::workspace_file::safe_segment(ws_folder, "workspace folder")?;
+        let project = crate::workspace_file::safe_segment(&self.name, "project folder")?;
+        let dir = format!("{ws}/{project}");
+        let root = crate::settings::workspaces_root();
+        let abs = format!("{}/{}", root.trim_end_matches('/'), dir);
+        if !crate::workspace_file::is_within(&root, &abs) {
+            return Err(Error::Invalid(format!("worktree path escapes the workspaces root: {abs}")));
+        }
+        Ok(WorkspaceEntry {
             project_path: self.path.clone(),
             worktree_dir: Some(dir),
             branch: Some(self.branch.clone()),
             create_branch: true,
-        }
+        })
     }
 }
 
@@ -94,7 +102,7 @@ mod tests {
 
     #[test]
     fn worktree_entry_dir_and_branch() {
-        let e = ce("a", true, "a-ws").to_entry("ws");
+        let e = ce("a", true, "a-ws").to_entry("ws").unwrap();
         // Two-level dir `<workspace>/<project>`; resolved under the plugin's
         // workspaces root by git::worktree_dir_abs.
         assert_eq!(e.worktree_dir.as_deref(), Some("ws/a"));
@@ -104,7 +112,7 @@ mod tests {
 
     #[test]
     fn worktree_empty_branch_still_creates() {
-        let e = ce("a", true, "").to_entry("ws");
+        let e = ce("a", true, "").to_entry("ws").unwrap();
         // Worktree mode always creates a branch; an empty branch name is a
         // dialog bug rejected in views::create_workspace before this point.
         assert_eq!(e.worktree_dir.as_deref(), Some("ws/a"));
@@ -115,9 +123,16 @@ mod tests {
     #[test]
     fn open_entry_is_git_free() {
         // Mode "open": original project opens as-is — no worktree, no branch.
-        let e = ce("a", false, "ignored").to_entry("ws");
+        let e = ce("a", false, "ignored").to_entry("ws").unwrap();
         assert_eq!(e.worktree_dir, None);
         assert_eq!(e.branch, None);
         assert!(!e.create_branch);
+    }
+
+    #[test]
+    fn worktree_entry_rejects_traversal_names() {
+        assert!(ce("../../evil", true, "b").to_entry("ws").is_err());
+        assert!(ce("a/b", true, "b").to_entry("ws").is_err());
+        assert!(ce("a", true, "b").to_entry("../ws").is_err());
     }
 }
