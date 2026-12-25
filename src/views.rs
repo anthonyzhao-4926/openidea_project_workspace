@@ -1424,6 +1424,46 @@ mod tests {
     }
 
     #[test]
+    fn dialog_update_removal_succeeds_when_branch_already_missing() {
+        // Removing an entry whose worktree is gone and whose branch was
+        // already deleted must succeed: the workspace drops the project and
+        // persists without treating the missing branch as a failure.
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("branch -D") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "error: branch 'feature/ai_tool' not found".into(),
+                })
+            } else {
+                Ok(ok_proc())
+            }
+        });
+        seed_workspace(
+            "ws",
+            vec![
+                wt_entry("/r/a", "ws/a", "feature/ai_tool"),
+                open_entry("/r/b"),
+            ],
+        );
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 1, "removed project is dropped from the workspace");
+        assert_eq!(workspaces[0].entries[0].project_path, "/r/b");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(
+            _m.notifications()[0].level,
+            openidea_plugin::NotificationLevel::Info,
+            "missing branch is not reported as a failure"
+        );
+    }
+
+    #[test]
     fn dialog_update_rename_moves_worktrees() {
         let root = crate::settings::workspaces_root();
         let write_root = format!("fs.write:{root}");

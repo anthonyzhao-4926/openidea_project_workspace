@@ -217,14 +217,26 @@ fn remove_worktree(project_path: &str, abs: &str, task: &host::Task) -> Result<(
     }))
 }
 
-/// `git branch -D <branch>`. When git refuses because a linked worktree still
-/// holds the branch, remove that worktree and retry once.
+/// True when git reports the branch is already gone, so deleting it is a
+/// no-op success (the removal must stay idempotent: a workspace entry can be
+/// removed even if its branch was deleted by hand earlier).
+fn branch_missing(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("not found") || lower.contains("no such branch") || lower.contains("does not exist")
+}
+
+/// `git branch -D <branch>`. A missing branch counts as success. When git
+/// refuses because a linked worktree still holds the branch, remove that
+/// worktree and retry once.
 fn delete_created_branch(project_path: &str, branch: &str, task: &host::Task) -> Result<(), Error> {
     let out = run_args(project_path, &["branch".into(), "-D".into(), branch.into()], task, false)?;
     if out.status == Some(0) {
         return Ok(());
     }
     let raw = out.stderr.trim();
+    if branch_missing(raw) {
+        return Ok(());
+    }
     if raw.to_lowercase().contains("used by worktree") {
         if let Some(actual) = linked_worktree_for_branch(project_path, branch, task)? {
             remove_worktree(project_path, &actual, task)?;
@@ -233,6 +245,9 @@ fn delete_created_branch(project_path: &str, branch: &str, task: &host::Task) ->
                 return Ok(());
             }
             let retry_raw = retry.stderr.trim();
+            if branch_missing(retry_raw) {
+                return Ok(());
+            }
             return Err(Error::Failed(if retry_raw.is_empty() {
                 format!("git branch -D {branch} failed (status {:?})", retry.status)
             } else {
@@ -583,6 +598,29 @@ mod tests {
         delete(&e, "/p/a", &task).unwrap();
         let runs = _m.process_runs();
         assert_eq!(runs.len(), 2, "branch -D still ran after the tolerated removal");
+    }
+
+    #[test]
+    fn delete_missing_branch_counts_as_success() {
+        // The worktree was removed, but the branch is already gone (deleted by
+        // hand earlier): git says "branch 'x' not found" — treat as success so
+        // the workspace entry can be removed.
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("branch -D") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "error: branch 'feature/ai_tool' not found".into(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feature/ai_tool"), true);
+        delete(&e, "/p/a", &task).unwrap();
     }
 
     #[test]
