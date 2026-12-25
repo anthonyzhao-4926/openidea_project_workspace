@@ -15,6 +15,9 @@
 use crate::model::WorkspaceEntry;
 use openidea_plugin::{Error, host};
 use serde::Serialize;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Manifest path relative to a workspace folder, as OpenIdea itself writes it.
 pub const MANIFEST: &str = ".openidea/workspace.json";
@@ -51,11 +54,98 @@ pub fn workspace_folder(name: &str) -> Result<String, Error> {
     safe_segment(name, "workspace name")
 }
 
+static FOLDER_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FOLDER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: pin the next generated folder id. Production always uses the
+/// random generator below.
+#[cfg(test)]
+pub fn set_test_folder_id(id: Option<String>) {
+    TEST_FOLDER_ID.with(|slot| *slot.borrow_mut() = id);
+}
+
+/// A random ASCII directory identifier independent of the workspace display
+/// name. Generated once at creation and stored in `Workspace.folder`, so two
+/// display names cannot collide through filesystem case-folding or Unicode
+/// normalization rules.
+pub fn new_folder_id() -> String {
+    #[cfg(test)]
+    if let Some(id) = TEST_FOLDER_ID.with(|slot| slot.borrow().clone()) {
+        return id;
+    }
+    let counter = FOLDER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let state = RandomState::new();
+    let part = |tag: u64| {
+        let mut h = state.build_hasher();
+        h.write_u64(counter);
+        h.write_u64(tag);
+        h.finish()
+    };
+    format!("ws-{:016x}{:016x}", part(1), part(2))
+}
+
 /// Key used to detect directory aliases on case-insensitive filesystems.
 /// Workspace folder identifiers are compared case-insensitively so two
 /// records cannot share the same directory by differing only in case.
 pub fn folder_key(folder: &str) -> String {
     folder.to_lowercase()
+}
+
+/// Remove an empty directory; non-empty or missing directories are left alone.
+fn rm_dir_if_empty(path: &str) {
+    let _ = host::run_process("rm", &["-d".into(), path.into()], None);
+}
+
+/// Best-effort creation of a directory, returning whether this call created it.
+fn mkdir_tracked(path: &str) -> Result<bool, Error> {
+    let out = host::run_process("mkdir", &[path.into()], None)?;
+    Ok(out.status == Some(0))
+}
+
+/// Whether two absolute directories resolve to the same directory on the
+/// actual filesystem (case-insensitive names, Unicode normalization aliases,
+/// symlinks, …). Uses a temporary empty child directory as a probe and removes
+/// it afterwards; directories created only for the probe are removed again.
+/// Returns `Err` when the filesystem cannot be probed, so callers can stay
+/// conservative.
+pub fn dirs_alias(a: &str, b: &str) -> Result<bool, Error> {
+    if a == b {
+        return Ok(true);
+    }
+    let root = crate::settings::workspaces_root();
+    mkdir_p(&root)?;
+    let created_a = mkdir_tracked(a)?;
+    let created_b = mkdir_tracked(b)?;
+    let probe = format!(".openidea-owner-probe-{}", new_folder_id());
+    let pa = format!("{}/{}", a.trim_end_matches('/'), probe);
+    let pb = format!("{}/{}", b.trim_end_matches('/'), probe);
+    let result = (|| -> Result<bool, Error> {
+        let first = host::run_process("mkdir", &[pa.clone()], None)?;
+        if first.status != Some(0) {
+            return Err(Error::Failed(format!(
+                "cannot verify workspace folder ownership at {a}: {}",
+                first.stderr.trim()
+            )));
+        }
+        let second = host::run_process("mkdir", &[pb.clone()], None)?;
+        // A failed second mkdir can mean an alias (probe already exists there)
+        // or an unprobeable path. Either way ownership is not confirmed
+        // distinct; callers treat it conservatively.
+        Ok(second.status != Some(0))
+    })();
+    rm_dir_if_empty(&pa);
+    rm_dir_if_empty(&pb);
+    if created_a {
+        rm_dir_if_empty(a);
+    }
+    if created_b {
+        rm_dir_if_empty(b);
+    }
+    result
 }
 
 /// The validated folder identifier used for a project's worktree.
@@ -312,5 +402,61 @@ mod tests {
         assert_eq!(folder_key("Foo"), folder_key("foo"));
         assert_eq!(folder_key("FOO"), folder_key("foo"));
         assert_ne!(folder_key("foo"), folder_key("bar"));
+    }
+
+    #[test]
+    fn new_folder_id_is_random_ascii_and_independent_of_display_name() {
+        set_test_folder_id(None);
+        let a = new_folder_id();
+        let b = new_folder_id();
+        assert_ne!(a, b);
+        for id in [&a, &b] {
+            assert!(id.starts_with("ws-"), "{id}");
+            assert!(id.len() > 20, "{id}");
+            assert!(id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'), "{id}");
+        }
+    }
+
+    #[test]
+    fn dirs_alias_checks_actual_filesystem_identity() {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+        use std::rc::Rc;
+        set_test_folder_id(None);
+        let _m = MockHost::install().with_capabilities(&["process:mkdir", "process:rm"]);
+        let dirs: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+        let norm = |p: &str| p.to_lowercase().replace("e\u{301}", "\u{e9}");
+        let mk = dirs.clone();
+        _m.on_process("mkdir", move |args, _| {
+            let path = args.last().cloned().unwrap_or_default();
+            if args.first().map(String::as_str) == Some("-p") {
+                mk.borrow_mut().insert(norm(&path));
+                return Ok(ok_out());
+            }
+            if mk.borrow_mut().insert(norm(&path)) {
+                Ok(ok_out())
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("mkdir: {path}: File exists"),
+                })
+            }
+        });
+        let rm = dirs.clone();
+        _m.on_process("rm", move |args, _| {
+            if args.first().map(String::as_str) == Some("-d") {
+                if let Some(p) = args.last() {
+                    rm.borrow_mut().remove(&norm(p));
+                }
+            }
+            Ok(ok_out())
+        });
+        let root = crate::settings::workspaces_root();
+        let nfc = format!("{root}/Caf\u{e9}");
+        let nfd = format!("{root}/Cafe\u{301}");
+        assert!(dirs_alias(&nfc, &nfd).unwrap(), "Unicode normalization aliases resolve to the same directory");
+        assert!(!dirs_alias(&format!("{root}/a"), &format!("{root}/b")).unwrap());
+        assert!(dirs.borrow().iter().all(|p| !p.contains(".openidea-owner-probe")), "probe dirs cleaned up");
     }
 }

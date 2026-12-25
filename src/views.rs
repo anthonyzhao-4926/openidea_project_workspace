@@ -291,18 +291,24 @@ fn resolve_dialog_entries(original_name: Option<&str>, entries: Vec<CreateEntry>
         .collect()
 }
 
-/// Whether another saved workspace occupies the same directory identifier on
-/// a case-insensitive filesystem.
-fn workspace_folder_taken(
+/// Whether another saved workspace resolves to the same actual directory on
+/// the filesystem (case-insensitive names, Unicode normalization aliases,
+/// symlinks, …). `Err` means ownership could not be verified; callers must
+/// treat that conservatively.
+fn folder_shared_with_other(
     all: &[crate::model::Workspace],
     exclude_name: Option<&str>,
     folder: &str,
-) -> bool {
-    let key = workspace_file::folder_key(folder);
-    all.iter()
-        .filter(|w| Some(w.name.as_str()) != exclude_name)
-        .filter_map(|w| w.effective_folder().ok())
-        .any(|f| workspace_file::folder_key(&f) == key)
+) -> Result<bool, Error> {
+    let dir = workspace_file::workspace_dir_for_folder(folder)?;
+    for w in all.iter().filter(|w| Some(w.name.as_str()) != exclude_name) {
+        let other = w.effective_folder()?;
+        let other_dir = workspace_file::workspace_dir_for_folder(&other)?;
+        if workspace_file::dirs_alias(&dir, &other_dir)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether another saved workspace has the same display name under
@@ -431,14 +437,37 @@ fn refresh_state() -> ViewState {
 /// If the manifest cannot be written, fall back to opening each entry's
 /// directory so the user still gets the projects.
 fn open_workspace(name: String) {
-    let Some(ws) = store::load_workspaces().into_iter().find(|w| w.name == name) else {
+    let all = store::load_workspaces();
+    let Some(ws) = all.iter().find(|w| w.name == name).cloned() else {
         return;
     };
     if let Ok(folder) = ws.effective_folder() {
-        if workspace_file::write_manifest(&folder, &ws.name, &ws.entries).is_ok() {
-            if let Ok(dir) = workspace_file::workspace_dir_for_folder(&folder) {
-                let _ = host::open_project(&dir, true);
-                return;
+        match folder_shared_with_other(&all, Some(&ws.name), &folder) {
+            Ok(false) => {
+                if workspace_file::write_manifest(&folder, &ws.name, &ws.entries).is_ok() {
+                    if let Ok(dir) = workspace_file::workspace_dir_for_folder(&folder) {
+                        let _ = host::open_project(&dir, true);
+                        return;
+                    }
+                }
+            }
+            Ok(true) => {
+                host::notify(
+                    openidea_plugin::NotificationLevel::Warning,
+                    "Project Workspace",
+                    &format!(
+                        "Workspace folder '{folder}' resolves to the same directory as another workspace; opened its projects without overwriting the shared workspace manifest."
+                    ),
+                );
+            }
+            Err(err) => {
+                host::notify(
+                    openidea_plugin::NotificationLevel::Warning,
+                    "Project Workspace",
+                    &format!(
+                        "Could not verify ownership of workspace folder '{folder}' ({err}); opened its projects without overwriting the workspace manifest."
+                    ),
+                );
             }
         }
     }
@@ -454,22 +483,40 @@ fn open_workspace(name: String) {
 /// confirm gate runs first. `host::confirm` returning `false` (dismissed /
 /// "No") is silent.
 fn confirm_delete(main: &mut crate::Main, name: String) -> Result<(), Error> {
-    let shared = store::load_workspaces().into_iter().find(|w| w.name == name).and_then(|ws| {
-        let folder = ws.effective_folder().ok()?;
-        let all = store::load_workspaces();
-        workspace_folder_taken(&all, Some(&ws.name), &folder).then_some(())
-    }).is_some();
-    let shared_note = if shared {
-        " Its workspace folder is shared with another workspace, so that folder and its contents will be preserved."
-    } else {
-        ""
-    };
+    let all = store::load_workspaces();
+    if let Some(ws) = all.iter().find(|w| w.name == name) {
+        if let Ok(folder) = ws.effective_folder() {
+            match folder_shared_with_other(&all, Some(&ws.name), &folder) {
+                Ok(false) => {}
+                Ok(true) => {
+                    host::notify(
+                        openidea_plugin::NotificationLevel::Warning,
+                        "Project Workspace",
+                        &format!(
+                            "Cannot delete workspace '{name}': its folder '{folder}' resolves to the same directory as another workspace. Its manifest and worktrees were left in place."
+                        ),
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    host::notify(
+                        openidea_plugin::NotificationLevel::Warning,
+                        "Project Workspace",
+                        &format!(
+                            "Cannot delete workspace '{name}': could not verify ownership of folder '{folder}' ({err}). Its manifest and worktrees were left in place."
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
     let ok = host::confirm(
         "Delete workspace",
         &format!(
             "Delete workspace '{name}'?\n\nThis removes its worktree folders (all files inside), \
              the branches it created with -b, the OpenIdea workspace files, and the saved record. \
-             This cannot be undone.{shared_note}"
+             This cannot be undone."
         ),
     )?;
     if ok {
@@ -504,26 +551,47 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
             String::new()
         }
     };
-    let dir_shared = !ws_folder.is_empty() && workspace_folder_taken(&all, Some(&ws.name), &ws_folder);
-    for (i, e) in ws.entries.iter().enumerate() {
-        if task.is_cancelled() {
-            all_ok = false;
-            break;
+    let exclusive = if ws_folder.is_empty() {
+        false
+    } else {
+        match folder_shared_with_other(&all, Some(&ws.name), &ws_folder) {
+            Ok(false) => true,
+            Ok(true) => {
+                failures.push((
+                    ws_folder.clone(),
+                    "workspace folder resolves to the same directory as another workspace; manifest and worktrees left in place".into(),
+                ));
+                false
+            }
+            Err(err) => {
+                failures.push((
+                    ws_folder.clone(),
+                    format!("could not verify workspace folder ownership: {err}; manifest and worktrees left in place"),
+                ));
+                false
+            }
         }
-        task.report(i as u32, Some(total), Some(&e.project_path));
-        if ws_folder.is_empty() {
-            break;
-        }
-        if let Err(err) = delete_entry_owned(&all, &ws.name, &ws_folder, e, &task) {
-            if matches!(err, Error::Cancelled) {
+    };
+    if exclusive {
+        for (i, e) in ws.entries.iter().enumerate() {
+            if task.is_cancelled() {
                 all_ok = false;
                 break;
             }
-            failures.push((e.project_path.clone(), err.to_string()));
-            all_ok = false;
+            task.report(i as u32, Some(total), Some(&e.project_path));
+            if let Err(err) = delete_entry_owned(&all, &ws.name, &ws_folder, e, &task) {
+                if matches!(err, Error::Cancelled) {
+                    all_ok = false;
+                    break;
+                }
+                failures.push((e.project_path.clone(), err.to_string()));
+                all_ok = false;
+            }
         }
+    } else {
+        all_ok = false;
     }
-    if all_ok && !dir_shared {
+    if all_ok {
         if let Err(rm_err) = workspace_file::remove_workspace_files(&ws_folder) {
             failures.push((
                 workspace_file::workspace_dir_for_folder(&ws_folder)
@@ -537,7 +605,7 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
         all.retain(|w| w.name != name);
         let _ = store::save_workspaces(&all);
     }
-    notify_delete_result(&name, &failures, (all_ok && dir_shared).then_some(ws_folder.as_str()));
+    notify_delete_result(&name, &failures);
     main.state = refresh_state();
     Ok(())
 }
@@ -545,15 +613,10 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
 /// Notify the outcome of a delete. All clear → info; any failure → warning
 /// listing the entries that could not be cleaned (the workspace record was
 /// kept so the user can retry).
-fn notify_delete_result(name: &str, failures: &[(String, String)], preserved_folder: Option<&str>) {
+fn notify_delete_result(name: &str, failures: &[(String, String)]) {
     let (body, level) = if failures.is_empty() {
-        let note = preserved_folder.map_or_else(String::new, |folder| {
-            format!(
-                "\nThe shared workspace folder '{folder}' was preserved so another workspace's files stay intact."
-            )
-        });
         (
-            format!("Workspace '{name}' deleted.{note}"),
+            format!("Workspace '{name}' deleted."),
             openidea_plugin::NotificationLevel::Info,
         )
     } else {
@@ -585,26 +648,54 @@ fn create_workspace(main: &mut crate::Main, name: String, open: bool, entries: V
     if name.is_empty() || entries.is_empty() {
         return Ok(());
     }
-    let ws_folder = match workspace_file::workspace_folder(&name) {
-        Ok(folder) => folder,
-        Err(err) => {
-            host::notify(
-                openidea_plugin::NotificationLevel::Warning,
-                "Project Workspace",
-                &format!("Cannot create workspace '{name}': {err}"),
-            );
-            main.state = refresh_state();
-            return Ok(());
-        }
-    };
-    let all = store::load_workspaces();
-    if workspace_name_taken(&all, None, &name) || workspace_folder_taken(&all, None, &ws_folder) {
+    if let Err(err) = workspace_file::workspace_folder(&name) {
         host::notify(
             openidea_plugin::NotificationLevel::Warning,
             "Project Workspace",
-            &format!(
-                "Workspace '{name}' already exists (workspace names and folders are compared case-insensitively)."
-            ),
+            &format!("Cannot create workspace '{name}': {err}"),
+        );
+        main.state = refresh_state();
+        return Ok(());
+    }
+    let all = store::load_workspaces();
+    if workspace_name_taken(&all, None, &name) {
+        host::notify(
+            openidea_plugin::NotificationLevel::Warning,
+            "Project Workspace",
+            &format!("Workspace '{name}' already exists (workspace names are compared case-insensitively)."),
+        );
+        main.state = refresh_state();
+        return Ok(());
+    }
+    // New workspaces get a random ASCII folder id independent of the display
+    // name; verify on the actual filesystem that it collides with no record.
+    let mut ws_folder = workspace_file::new_folder_id();
+    let mut unique = false;
+    for _ in 0..8 {
+        match folder_shared_with_other(&all, None, &ws_folder) {
+            Ok(false) => {
+                unique = true;
+                break;
+            }
+            Ok(true) => {
+                ws_folder = workspace_file::new_folder_id();
+            }
+            Err(err) => {
+                host::notify(
+                    openidea_plugin::NotificationLevel::Warning,
+                    "Project Workspace",
+                    &format!("Cannot verify a unique workspace folder: {err}"),
+                );
+                main.state = refresh_state();
+                return Ok(());
+            }
+        }
+    }
+    if !unique {
+        host::notify(
+            openidea_plugin::NotificationLevel::Warning,
+            "Project Workspace",
+            &format!("Cannot create workspace '{name}': could not allocate a unique folder identifier."),
         );
         main.state = refresh_state();
         return Ok(());
@@ -739,22 +830,37 @@ fn update_workspace(
             return Ok(());
         }
     };
+    match folder_shared_with_other(&all, Some(&old.name), &stable_folder) {
+        Ok(false) => {}
+        Ok(true) => {
+            host::notify(
+                openidea_plugin::NotificationLevel::Warning,
+                "Project Workspace",
+                &format!(
+                    "Cannot update workspace '{original_name}': its folder '{stable_folder}' resolves to the same directory as another workspace. Its manifest and worktrees were left in place."
+                ),
+            );
+            main.state = refresh_state();
+            return Ok(());
+        }
+        Err(err) => {
+            host::notify(
+                openidea_plugin::NotificationLevel::Warning,
+                "Project Workspace",
+                &format!(
+                    "Cannot update workspace '{original_name}': could not verify ownership of folder '{stable_folder}' ({err}). Its manifest and worktrees were left in place."
+                ),
+            );
+            main.state = refresh_state();
+            return Ok(());
+        }
+    }
     if name != original_name {
         if workspace_name_taken(&all, Some(&original_name), &name) {
             host::notify(
                 openidea_plugin::NotificationLevel::Warning,
                 "Project Workspace",
                 &format!("Workspace '{name}' already exists."),
-            );
-            return Ok(());
-        }
-        if workspace_folder_taken(&all, Some(&original_name), &stable_folder) {
-            host::notify(
-                openidea_plugin::NotificationLevel::Warning,
-                "Project Workspace",
-                &format!(
-                    "Cannot rename workspace '{original_name}': its folder '{stable_folder}' is shared with another workspace."
-                ),
             );
             return Ok(());
         }
@@ -1038,6 +1144,7 @@ mod tests {
     /// it or a file lives under it, so `fs.write` is granted on the manifest
     /// directory as well as the workspaces root.
     fn install_workspace_host(ws_name: &str) -> MockHost {
+        crate::workspace_file::set_test_folder_id(Some(ws_name.to_string()));
         let root = crate::settings::workspaces_root();
         let write_root = format!("fs.write:{root}");
         let read_root = format!("fs.read:{root}");
@@ -1053,6 +1160,62 @@ mod tests {
         ]);
         mock.on_process("mkdir", |_, _| Ok(ok_proc()));
         mock.on_process("rm", |_, _| Ok(ok_proc()));
+        mock
+    }
+
+    fn norm_case(path: &str) -> String {
+        path.to_lowercase()
+    }
+
+    fn norm_nfc(path: &str) -> String {
+        path.to_lowercase().replace("e\u{301}", "\u{e9}")
+    }
+
+    /// Host grants plus a tiny stateful directory mock whose keys pass through
+    /// `norm`, so tests can simulate case-insensitive or normalization-alias
+    /// filesystems for `mkdir`/`rm -d` probes.
+    fn install_workspace_host_normalized(ws_name: &str, norm: fn(&str) -> String) -> MockHost {
+        crate::workspace_file::set_test_folder_id(Some(ws_name.to_string()));
+        let root = crate::settings::workspaces_root();
+        let write_root = format!("fs.write:{root}");
+        let read_root = format!("fs.read:{root}");
+        let write_meta = format!("fs.write:{root}/{ws_name}/.openidea");
+        let mock = MockHost::install().with_capabilities(&[
+            "process:git",
+            "process:mkdir",
+            "process:rm",
+            "storage",
+            write_root.as_str(),
+            read_root.as_str(),
+            write_meta.as_str(),
+        ]);
+        let dirs: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
+        let mk_dirs = dirs.clone();
+        mock.on_process("mkdir", move |args, _| {
+            let path = args.last().cloned().unwrap_or_default();
+            if args.first().map(String::as_str) == Some("-p") {
+                mk_dirs.borrow_mut().insert(norm(&path));
+                return Ok(ok_proc());
+            }
+            let key = norm(&path);
+            if !mk_dirs.borrow_mut().insert(key) {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("mkdir: {path}: File exists"),
+                });
+            }
+            Ok(ok_proc())
+        });
+        mock.on_process("rm", move |args, _| {
+            if args.first().map(String::as_str) == Some("-d") {
+                if let Some(path) = args.last() {
+                    dirs.borrow_mut().remove(&norm(path));
+                }
+            }
+            Ok(ok_proc())
+        });
         mock
     }
 
@@ -1430,6 +1593,43 @@ mod tests {
     }
 
     #[test]
+    fn dialog_create_uses_random_folder_id_independent_of_display_name() {
+        let folder = "ws-0123456789abcdef0123456789abcdef";
+        crate::workspace_file::set_test_folder_id(Some(folder.into()));
+        let root = crate::settings::workspaces_root();
+        let write_root = format!("fs.write:{root}");
+        let read_root = format!("fs.read:{root}");
+        let write_meta = format!("fs.write:{root}/{folder}/.openidea");
+        let _m = MockHost::install().with_capabilities(&[
+            "process:git",
+            "process:mkdir",
+            "process:rm",
+            "storage",
+            write_root.as_str(),
+            read_root.as_str(),
+            write_meta.as_str(),
+        ]);
+        _m.on_process("mkdir", |_, _| Ok(ok_proc()));
+        _m.on_process("rm", |_, _| Ok(ok_proc()));
+        known_projects(&["/r/a"]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"create","name":"My Workspace","open":false,"entries":[
+            {"path":"/r/a","name":"a","worktree":false,"branch":""}]}"#;
+        main.handle(DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].name, "My Workspace");
+        assert_eq!(workspaces[0].folder, folder, "folder id is independent of the display name");
+        let manifest = read_manifest(folder);
+        assert_eq!(manifest["name"], "My Workspace");
+        assert!(
+            crate::workspace_file::workspace_dir_for_folder(folder).unwrap().ends_with(folder),
+            "manifest lives under the random folder id, not the display name"
+        );
+        crate::workspace_file::set_test_folder_id(None);
+    }
+
+    #[test]
     fn dialog_update_rejects_traversal_rename() {
         let _m = install_workspace_host("ws");
         git_ok(&_m);
@@ -1651,6 +1851,40 @@ mod tests {
         let workspaces = crate::store::load_workspaces();
         assert_eq!(workspaces[0].entries.len(), 1);
         assert_eq!(workspaces[0].entries[0].project_path, "/r/b");
+    }
+
+    #[test]
+    fn dialog_update_refuses_to_drop_worktree_with_uncommitted_changes() {
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: " M dirty.txt\n?? untracked.txt\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: if joined.contains("symbolic-ref") { "origin/main\n".into() } else { String::new() },
+                stderr: String::new(),
+            })
+        });
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string())), "dirty worktree is not removed");
+        assert!(!runs.iter().any(|r| r.args.contains(&"-D".to_string())), "its branch is not deleted");
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2, "the dirty project is kept in the workspace");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(body.contains("uncommitted changes") && body.contains("dirty.txt") && body.contains("untracked.txt"));
     }
 
     #[test]
@@ -2116,56 +2350,159 @@ mod tests {
     }
 
     #[test]
-    fn ws_delete_shared_case_alias_preserves_directory_and_other_workspace() {
+    fn ws_delete_refuses_dirty_worktree_and_keeps_record() {
+        let _m = install_workspace_host("ws1");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "?? WIP.txt\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        _m.answer_next_prompt(Some(&[])); // confirm → true
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string())));
+        assert_eq!(crate::store::load_workspaces().len(), 1, "record kept while dirty worktree remains");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        assert!(_m.notifications()[0].body.contains("WIP.txt"));
+    }
+
+    #[test]
+    fn ws_delete_shared_case_alias_preserves_directory_and_records() {
         // Two legacy records differing only in case share one directory on a
-        // case-insensitive filesystem. Deleting one removes only its own
-        // worktree and record; the shared directory and the other workspace
-        // stay untouched.
-        let _m = install_workspace_host("Foo");
+        // case-insensitive filesystem. Ownership cannot be confirmed
+        // exclusive, so deleting one preserves the manifest, the worktrees and
+        // both records.
+        let _m = install_workspace_host_normalized("Foo", norm_case);
         git_ok(&_m);
         seed_workspace("Foo", vec![wt_entry("/r/a", "Foo/a", "a-ws")]);
         seed_workspace("foo", vec![wt_entry("/r/b", "foo/b", "b-ws")]);
         let inv = _m.invocation();
         let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
-        _m.answer_next_prompt(Some(&[])); // confirm → true
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"Foo"}"#.into()), &inv).unwrap();
         let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.program == "git"), "shared folder worktrees must not reach Git");
         assert!(
-            runs.iter().any(|r| r.args.contains(&"remove".to_string())
-                && r.args.contains(&format!("{}/Foo/a", crate::settings::workspaces_root()))),
-            "the deleted workspace's own worktree is removed"
+            !runs.iter().any(|r| r.program == "rm" && r.args.contains(&"-f".to_string())),
+            "shared workspace manifest is preserved"
         );
-        assert!(
-            !runs.iter().any(|r| r.args.iter().any(|a| a.contains("foo/b"))),
-            "the other workspace's worktree is never touched"
-        );
-        assert!(!runs.iter().any(|r| r.program == "rm"), "shared workspace directory is preserved");
         let left = crate::store::load_workspaces();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].name, "foo");
+        assert_eq!(left.len(), 2);
         assert_eq!(_m.notifications().len(), 1);
-        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
-        assert!(_m.notifications()[0].body.contains("preserved"));
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        assert!(_m.notifications()[0].body.contains("same directory as another workspace"));
+        assert!(_m.notifications()[0].body.contains("left in place"));
     }
 
     #[test]
-    fn ws_delete_refuses_worktree_shared_by_case_alias() {
-        // If two records reference the same worktree path under a shared
-        // folder, deleting one must leave the worktree in place and keep the
-        // record so nothing belonging to the other workspace is lost.
-        let _m = install_workspace_host("Foo");
+    fn ws_delete_refuses_unicode_normalization_alias() {
+        // NFC "Café" and NFD "Cafe\u{301}" are different strings but resolve to
+        // the same directory on macOS. Ownership is verified on the actual
+        // filesystem, not by lowercasing strings.
+        let nfc = "Caf\u{e9}";
+        let nfd = "Cafe\u{301}";
+        let _m = install_workspace_host_normalized(nfc, norm_nfc);
         git_ok(&_m);
-        seed_workspace("Foo", vec![wt_entry("/r/a", "Foo/a", "a-ws")]);
-        seed_workspace("foo", vec![wt_entry("/r/a", "foo/a", "a-ws")]);
+        seed_workspace(nfc, vec![wt_entry("/r/a", &format!("{nfc}/a"), "a-ws")]);
+        seed_workspace(nfd, vec![wt_entry("/r/b", &format!("{nfd}/b"), "b-ws")]);
         let inv = _m.invocation();
         let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
-        _m.answer_next_prompt(Some(&[])); // confirm → true
-        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"Foo"}"#.into()), &inv).unwrap();
+        let msg = serde_json::json!({"t":"ws-delete","name":nfc}).to_string();
+        main.handle(VIEW_ID, ViewEvent::Message(msg), &inv).unwrap();
         assert!(!_m.process_runs().iter().any(|r| r.program == "git"), "shared worktree must not reach Git");
-        assert_eq!(crate::store::load_workspaces().len(), 2, "record kept when its worktree is shared");
+        assert_eq!(crate::store::load_workspaces().len(), 2, "records kept when folders alias");
         assert_eq!(_m.notifications().len(), 1);
         assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
-        assert!(_m.notifications()[0].body.contains("also referenced by workspace 'foo'"));
+        assert!(_m.notifications()[0].body.contains("resolves to the same directory as another workspace"));
+    }
+
+    #[test]
+    fn ws_update_refuses_unicode_normalization_alias() {
+        // Editing a legacy workspace whose folder aliases another record must
+        // not rewrite the shared manifest or touch its worktrees.
+        let nfc = "Caf\u{e9}";
+        let nfd = "Cafe\u{301}";
+        let _m = install_workspace_host_normalized(nfc, norm_nfc);
+        git_ok(&_m);
+        seed_workspace(nfc, vec![open_entry("/r/a")]);
+        seed_workspace(nfd, vec![open_entry("/r/b")]);
+        let mut main = crate::Main::default();
+        let payload = serde_json::json!({
+            "t":"update", "originalName":nfc, "name":nfc, "open":false,
+            "entries":[{"path":"/r/a","name":"a","worktree":false,"branch":""}]
+        })
+        .to_string();
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload), &_m.invocation()).unwrap();
+        assert!(!_m.process_runs().iter().any(|r| r.program == "git"), "aliased folder must not run Git");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        assert!(_m.notifications()[0].body.contains("resolves to the same directory as another workspace"));
+        assert!(_m.notifications()[0].body.contains("left in place"));
+    }
+
+    #[test]
+    fn ws_open_with_aliased_folder_does_not_overwrite_shared_manifest() {
+        let nfc = "Caf\u{e9}";
+        let nfd = "Cafe\u{301}";
+        crate::workspace_file::set_test_folder_id(None);
+        let _m = MockHost::install().with_capabilities(&["process:mkdir", "process:rm", "storage"]);
+        let dirs: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
+        let mk = dirs.clone();
+        _m.on_process("mkdir", move |args, _| {
+            let path = args.last().cloned().unwrap_or_default();
+            if args.first().map(String::as_str) == Some("-p") {
+                mk.borrow_mut().insert(norm_nfc(&path));
+                return Ok(ok_proc());
+            }
+            if mk.borrow_mut().insert(norm_nfc(&path)) {
+                Ok(ok_proc())
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("mkdir: {path}: File exists"),
+                })
+            }
+        });
+        let rm = dirs.clone();
+        _m.on_process("rm", move |args, _| {
+            if args.first().map(String::as_str) == Some("-d") {
+                if let Some(p) = args.last() {
+                    rm.borrow_mut().remove(&norm_nfc(p));
+                }
+            }
+            Ok(ok_proc())
+        });
+        seed_workspace(nfc, vec![open_entry("/r/a")]);
+        seed_workspace(nfd, vec![open_entry("/r/b")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        let msg = serde_json::json!({"t":"ws-open","name":nfc}).to_string();
+        main.handle(VIEW_ID, ViewEvent::Message(msg), &inv).unwrap();
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        assert!(_m.notifications()[0].body.contains("without overwriting the shared workspace manifest"));
+        assert!(
+            _m.opened_projects().iter().any(|(p, new_window)| p == "/r/a" && *new_window),
+            "falls back to opening entries individually"
+        );
+        assert!(
+            host::fs::read_file(
+                &format!("{}/.openidea/workspace.json", crate::workspace_file::workspace_dir_for_folder(nfc).unwrap())
+            )
+            .is_err(),
+            "shared manifest was not written"
+        );
     }
 
     #[test]
