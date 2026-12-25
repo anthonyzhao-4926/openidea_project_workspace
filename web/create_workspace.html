@@ -4,18 +4,25 @@
      The page owns all draft state; the plugin never sees intermediate edits.
      Protocol (openidea.postMessage / openidea.onMessage, JSON):
        page → plugin  { t: "ready" }                            on load
+       page → plugin  { t: "add" }                              pick a folder (same as Projects +)
        page → plugin  { t: "create", name, entries: [{ path, name, worktree, branch }] }
-       plugin → page  { t: "init", projects: [{ path, name }], workspaceNames: [..] } answer to ready
+       page → plugin  { t: "update", originalName, name, entries: [...], open }
+       plugin → page  { t: "init", projects: [{ path, name }], workspaceNames: [..], select?: path,
+                        edit?: { name, entries: [{ path, name, worktree, branch }] } }
+                        answer to ready / add (select = the folder just picked, auto-checked;
+                        edit = prefills the form when opened from a workspace row)
 
      Worktree mode starts the new branch from origin's default branch (the
      plugin resolves it per project); the worktree dir is
      <workspace>/<project> under the plugin's .project_workspaces root.
+     The plugin then writes <workspace>/.openidea/workspace.json so the
+     folder is a real OpenIdea workspace (version, name, project paths).
      The branch name is required in worktree mode (empty disables Create),
      and a duplicate workspace name (one of workspaceNames) disables both
      buttons too — the instance folder would collide.
      The title-bar ✕ / Escape just close — nothing is saved unless the user
      clicks "仅保存" or "保存并打开". The create message carries `open: true`
-     for "保存并打开", so the plugin opens each successful worktree dir. -->
+     for "保存并打开", so the plugin opens the workspace folder. -->
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
@@ -37,7 +44,7 @@
     height: var(--openidea-h-field, 28px); flex: 1; max-width: 320px;
     background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
     border-radius: var(--openidea-radius-control, 6px); color: var(--openidea-fg);
-    padding: 0 10px; font: inherit; outline: none;
+    padding: 0 10px; font: inherit; outline: none; text-transform: none;
   }
   .name-row input:focus { border-color: var(--openidea-focus-ring, #3574f0); }
   .name-row .hint { color: var(--openidea-fg-faint, #7a7d81); font-size: 12px; }
@@ -50,17 +57,22 @@
         color: var(--openidea-fg-muted, #bcbec4); font-weight: 600;
         border-bottom: 1px solid var(--openidea-border, #3c3f44); }
   .ph .count { margin-left: auto; color: var(--openidea-fg-faint, #7a7d81); font-weight: 400; font-size: 11px; }
+  .ph .add { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px;
+             border: none; background: transparent; color: var(--openidea-fg-muted, #bcbec4); border-radius: 4px;
+             cursor: pointer; padding: 0; }
+  .ph .add:hover { background: var(--openidea-bg-hover, #393b40); color: var(--openidea-fg-strong, #fff); }
+  .ph .add svg { width: 14px; height: 14px; }
   .search { margin: 8px 10px 4px; height: var(--openidea-h-field, 28px); position: relative; display: flex; align-items: center;
             background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
             border-radius: var(--openidea-radius-control, 6px); padding: 0 10px 0 28px; }
-  .search input { flex: 1; background: transparent; border: none; outline: none; color: var(--openidea-fg); font: inherit; }
+  .search input { flex: 1; background: transparent; border: none; outline: none; color: var(--openidea-fg); font: inherit; text-transform: none; }
   .search svg { position: absolute; left: 8px; width: 14px; height: 14px; color: var(--openidea-fg-faint, #7a7d81); }
   .batch { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
            border-bottom: 1px solid var(--openidea-border, #3c3f44); }
   .batch input { height: var(--openidea-h-field, 28px); flex: 1; min-width: 0;
                  background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
                  border-radius: var(--openidea-radius-control, 6px); color: var(--openidea-fg);
-                 padding: 0 9px; font: inherit; outline: none; }
+                 padding: 0 9px; font: inherit; outline: none; text-transform: none; }
   .batch input:focus { border-color: var(--openidea-focus-ring, #3574f0); }
   .plist { flex: 1; overflow-y: auto; padding: 4px 6px 8px; }
   .pitem { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px;
@@ -87,7 +99,7 @@
   .ritem .branch { flex: 1; min-width: 100px; height: 24px;
                    background: var(--openidea-bg-input, #1e1f22); border: 1px solid var(--openidea-border-button, #4a4d52);
                    border-radius: 4px; color: var(--openidea-fg); padding: 0 8px; font: inherit;
-                   font-size: 12px; outline: none; }
+                   font-size: 12px; outline: none; text-transform: none; }
   .ritem .branch:focus { border-color: var(--openidea-focus-ring, #3574f0); }
   .ritem .branch:disabled { opacity: .35; }
   .ritem.off .nm { color: var(--openidea-fg-faint, #7a7d81); }
@@ -110,21 +122,23 @@
   .empty { color: var(--openidea-fg-faint, #7a7d81); text-align: center; padding: 40px 10px; font-size: 12px; }
 </style>
 </head>
-<body>
+<body spellcheck="false">
 
   <div class="name-row">
     <span class="lbl">Workspace name</span>
-    <input id="name" value="workspace" oninput="sync()" autofocus />
-    <span class="hint">worktree 目录为 ~/code_project/.project_workspaces/&lt;工作区&gt;/&lt;项目&gt;，从远端主分支切新分支</span>
+    <input id="name" value="" oninput="sync()" autofocus autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+    <span class="hint">工作区目录为 ~/code_project/.project_workspaces/&lt;工作区&gt;/，内含 .openidea/workspace.json；worktree 在其下按项目分子目录，从远端主分支切新分支</span>
   </div>
 
   <div class="dbody">
     <!-- 左：全部项目，已选的保留并显示勾选状态，再点取消勾选 -->
     <div class="pane">
-      <div class="ph"><span>Available projects</span><span class="count" id="availCount">0</span></div>
+      <div class="ph"><span>Available projects</span><span class="count" id="availCount">0</span>
+        <button class="add" title="Add Project" onclick="addProject()"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v10M3 8h10"/></svg></button>
+      </div>
       <div class="search">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
-        <input id="q" placeholder="Search projects…" oninput="render()" />
+        <input id="q" placeholder="Search projects…" oninput="render()" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
       </div>
       <div class="plist" id="avail"></div>
     </div>
@@ -133,7 +147,7 @@
     <div class="pane">
       <div class="ph"><span>Selected for workspace</span><span class="count" id="selCount">0</span></div>
       <div class="batch">
-        <input id="batchBranch" placeholder="新分支名（支持 {project} 占位，应用到所有 worktree 行）" />
+        <input id="batchBranch" placeholder="新分支名（支持 {project} 占位，应用到所有 worktree 行）" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
         <button class="btn" onclick="applyBatch()">应用到全部</button>
       </div>
       <div class="plist" id="sel"><div class="empty">勾选左侧项目，立即加入工作区。</div></div>
@@ -159,8 +173,10 @@ const ICO_FOLDER = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" s
 let PROJECTS = [];            // [{ path, name }] from the plugin's init
 let WS_NAMES = [];            // saved workspace names, for the duplicate pre-check
 const rows = [];              // [{ path, name, worktree, branch }]
+let EDIT_ORIGINAL = null;     // set when init.edit is present
+let INITED = false;           // first init prefills; later inits (add) keep the draft
 
-function wsName() { return document.getElementById('name').value.trim() || 'workspace'; }
+function wsName() { return document.getElementById('name').value.trim(); }
 function q() { return document.getElementById('q').value.trim().toLowerCase(); }
 function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
@@ -189,6 +205,7 @@ function render() {
           <span class="nm" title="${esc(r.name)}">${esc(r.name)}</span>
           <button class="mode${off ? '' : ' on'}" title="${modeTitle}" onclick="toggleMode(${i})">${modeIcon}</button>
           <input class="branch" value="${esc(r.branch)}" placeholder="新分支名（必填）" ${off ? 'disabled' : ''}
+                 autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
                  oninput="setBranch(${i}, this.value)" />
           <button class="rm" title="取消勾选" onclick="pick('${esc(r.path)}')">✕</button>
         </div>`;
@@ -206,20 +223,22 @@ function sync() {
   const nwt = rows.filter(r => r.worktree).length;
   let s = rows.length === 0 ? '' :
     `${rows.length} 个项目：${nwt} 个将创建 worktree（从远端主分支切新分支），${rows.length - nwt} 个直接打开`;
+  if (!wsName()) s += (s ? '；' : '') + '工作区名不能为空';
   if (badBranch) s += '；worktree 行的分支名不能为空';
   if (dup) s += '；工作区名已存在，请换个名字';
   document.getElementById('summary').textContent = s;
 }
 
 function pick(path) {
-  const p = PROJECTS.find(x => x.path === path);
-  if (!p) return;
   const i = rows.findIndex(r => r.path === path);
   if (i >= 0) {
     rows.splice(i, 1);          // 已勾选 → 取消勾选
-  } else {
-    rows.push({ path: p.path, name: p.name, worktree: true, branch: '' });
+    render();
+    return;
   }
+  const p = PROJECTS.find(x => x.path === path);
+  if (!p) return;
+  rows.push({ path: p.path, name: p.name, worktree: true, branch: '' });
   render();
 }
 function toggleMode(i) {
@@ -233,6 +252,13 @@ function applyBatch() {
   rows.forEach(r => { if (r.worktree) r.branch = tpl.replaceAll('{project}', r.name); });
   render();
 }
+function addProject() { openidea.postMessage(JSON.stringify({ t: 'add' })); }
+function selectPath(path) {
+  if (!path || rows.some(r => r.path === path)) return;
+  const p = PROJECTS.find(x => x.path === path);
+  if (!p) return;
+  rows.push({ path: p.path, name: p.name, worktree: true, branch: '' });
+}
 
 // "仅保存" (open=false) / "保存并打开" (open=true)：都先发 create 消息再关弹窗。
 // 标题栏 ✕ / Escape 只是关闭，什么都不保存。
@@ -241,19 +267,36 @@ function save(open) {
   if (rows.length === 0 || !name) return;
   if (rows.some(r => r.worktree && !r.branch.trim())) return;
   if (WS_NAMES.some(n => n === name)) return;   // duplicate name: buttons are already disabled
-  openidea.postMessage(JSON.stringify({
-    t: 'create',
+  const payload = {
+    t: EDIT_ORIGINAL ? 'update' : 'create',
     name,
     open,
     entries: rows.map(r => ({ path: r.path, name: r.name, worktree: r.worktree, branch: r.worktree ? r.branch.trim() : '' })),
-  }));
+  };
+  if (EDIT_ORIGINAL) payload.originalName = EDIT_ORIGINAL;
+  openidea.postMessage(JSON.stringify(payload));
   openidea.dialog.close();
 }
 
 openidea.onMessage(raw => {
   try {
     const m = JSON.parse(typeof raw === 'string' ? raw : raw.data);
-    if (m.t === 'init' && Array.isArray(m.projects)) { PROJECTS = m.projects; WS_NAMES = Array.isArray(m.workspaceNames) ? m.workspaceNames : []; render(); }
+    if (m.t === 'init' && Array.isArray(m.projects)) {
+      PROJECTS = m.projects.slice();
+      WS_NAMES = Array.isArray(m.workspaceNames) ? m.workspaceNames : [];
+      if (m.edit && !INITED) {
+        EDIT_ORIGINAL = m.edit.name;
+        document.getElementById('name').value = m.edit.name || '';
+        rows.length = 0;
+        (m.edit.entries || []).forEach(e => {
+          if (!PROJECTS.some(p => p.path === e.path)) PROJECTS.push({ path: e.path, name: e.name });
+          rows.push({ path: e.path, name: e.name, worktree: !!e.worktree, branch: e.branch || '' });
+        });
+      }
+      INITED = true;
+      if (typeof m.select === 'string') selectPath(m.select);
+      render();
+    }
   } catch (_) { /* ignore malformed */ }
 });
 openidea.postMessage(JSON.stringify({ t: 'ready' }));

@@ -6,16 +6,19 @@ mod settings;
 mod store;
 mod ui;
 mod views;
+mod workspace_file;
 
 use openidea_plugin::{Invocation, Plugin, register_plugin};
 
 pub struct Main {
     pub state: views::ViewState,
+    /// When set, the next dialog `ready` opens in edit mode for this workspace.
+    pub editing_workspace: Option<String>,
 }
 
 impl Default for Main {
     fn default() -> Self {
-        Self { state: views::ViewState::Loading }
+        Self { state: views::ViewState::Loading, editing_workspace: None }
     }
 }
 

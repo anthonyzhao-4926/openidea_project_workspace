@@ -29,11 +29,17 @@ pub enum Message {
     Open { path: String },
     /// Add a project (pick directory).
     Add,
+    /// Remove a manually-added project from the list (does not delete files).
+    Remove { path: String },
     /// Begin a new workspace draft — opens the create-workspace dialog.
     NewWorkspace,
+    /// Edit a saved workspace — opens the edit-workspace dialog.
+    WsEdit { name: String },
     /// Refresh.
     Refresh,
-    /// Open every project in a saved workspace.
+    /// Persist whether project rows show the full path after the name.
+    ShowPath { on: bool },
+    /// Open a saved workspace folder (OpenIdea multi-project workspace).
     WsOpen { name: String },
     /// Delete a saved workspace: removes its worktree folders, created
     /// branches, and the persisted record. `ws-delete-confirm` is the same
@@ -43,8 +49,11 @@ pub enum Message {
     /// The dialog page loaded and wants the project list to render.
     Ready,
     /// Create the workspace with the given name and entries. `open` requests
-    /// that each successful entry's directory be opened after create.
+    /// that the OpenIdea workspace folder be opened after create.
     Create { name: String, open: bool, entries: Vec<CreateEntry> },
+    /// Save edits to an existing workspace. `original_name` is the name when
+    /// the dialog opened; `name` may differ if the user renamed it.
+    Update { original_name: String, name: String, open: bool, entries: Vec<CreateEntry> },
 }
 
 impl Message {
@@ -55,8 +64,11 @@ impl Message {
         match obj.get("t")?.as_str()? {
             "open" => Some(Message::Open { path: str_field(obj, "path") }),
             "add" => Some(Message::Add),
+            "remove" => Some(Message::Remove { path: str_field(obj, "path") }),
             "new-workspace" => Some(Message::NewWorkspace),
+            "ws-edit" => Some(Message::WsEdit { name: str_field(obj, "name") }),
             "refresh" => Some(Message::Refresh),
+            "show-path" => Some(Message::ShowPath { on: obj.get("on").and_then(|v| v.as_bool()).unwrap_or(false) }),
             "ws-open" => Some(Message::WsOpen { name: str_field(obj, "name") }),
             "ws-delete" => Some(Message::WsDelete { name: str_field(obj, "name"), confirmed: false }),
             "ws-delete-confirm" => Some(Message::WsDelete { name: str_field(obj, "name"), confirmed: true }),
@@ -70,6 +82,17 @@ impl Message {
                     .map(|a| a.iter().filter_map(decode_entry).collect())
                     .unwrap_or_default();
                 Some(Message::Create { name, open, entries })
+            }
+            "update" => {
+                let original_name = str_field(obj, "originalName");
+                let name = str_field(obj, "name");
+                let open = obj.get("open").and_then(|o| o.as_bool()).unwrap_or(false);
+                let entries = obj
+                    .get("entries")
+                    .and_then(|e| e.as_array())
+                    .map(|a| a.iter().filter_map(decode_entry).collect())
+                    .unwrap_or_default();
+                Some(Message::Update { original_name, name, open, entries })
             }
             _ => None,
         }
@@ -107,7 +130,7 @@ body{margin:0;padding:6px}
 .pm-tbtn:hover{background:var(--openidea-bg-hover,#393b40);color:var(--openidea-fg-strong,#fff)}
 .pm-tbtn svg{width:16px;height:16px}
 .pm-filter{margin:0 0 6px;height:var(--openidea-h-field,28px);position:relative;display:flex;align-items:center;background:var(--openidea-bg-input,#1e1f22);border:1px solid var(--openidea-border-button,#4a4d52);border-radius:var(--openidea-radius-control,6px);color:var(--openidea-fg);padding:0 10px 0 28px}
-.pm-filter input{flex:1;background:transparent;border:none;outline:none;color:var(--openidea-fg);font:inherit}
+.pm-filter input{flex:1;background:transparent;border:none;outline:none;color:var(--openidea-fg);font:inherit;text-transform:none}
 .pm-filter svg{position:absolute;left:8px;width:14px;height:14px;color:var(--openidea-fg-faint,#7a7d81)}
 .pm-group{font-weight:600;padding:6px 6px 3px;display:flex;align-items:center;gap:4px;color:var(--openidea-fg-strong,#fff)}
 .pm-group .btns{margin-left:auto;display:inline-flex;align-items:center;gap:2px}
@@ -120,13 +143,19 @@ body{margin:0;padding:6px}
 .pm-ico svg{width:14px;height:14px}
 .pm-ws-ico{color:var(--openidea-accent,#3574f0)}
 .pm-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pm-badge{color:var(--openidea-fg-faint,#888);font-size:11px;flex:none}
-.pm-open{visibility:hidden;color:var(--openidea-fg-faint,#888);font-size:11px;flex:none}
-.pm-row.click:hover .pm-open{visibility:visible}
-.pm-del{visibility:hidden;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:none;border:none;background:transparent;color:var(--openidea-fg-faint,#888);border-radius:var(--openidea-radius-control,6px);cursor:pointer;padding:0}
-.pm-row.click:hover .pm-del{visibility:visible}
+.pm-row.with-path .pm-name{flex:0 1 auto}
+.pm-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;color:var(--openidea-fg-faint,#7a7d81);font-size:11px}
+.pm-switch{width:28px;height:16px;flex:none;border:none;border-radius:8px;padding:0;position:relative;cursor:pointer;background:var(--openidea-border-button,#4a4d52)}
+.pm-switch.on{background:var(--openidea-accent,#3574f0)}
+.pm-switch .knob{position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff}
+.pm-switch.on .knob{left:14px}
+.pm-sep{height:0;border:none;border-top:1px solid var(--openidea-border,#3c3f44);margin:10px 6px 6px}
+.pm-del,.pm-edit{visibility:hidden;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:none;border:none;background:transparent;color:var(--openidea-fg-faint,#888);border-radius:var(--openidea-radius-control,6px);cursor:pointer;padding:0}
+.pm-row.click:hover .pm-del,.pm-row.click:hover .pm-edit{visibility:visible}
+.pm-del.always{visibility:visible}
 .pm-del:hover{background:var(--openidea-bg-hover,#393b40);color:var(--openidea-danger,#e06c75)}
-.pm-del svg{width:13px;height:13px}
+.pm-edit:hover{background:var(--openidea-bg-hover,#393b40);color:var(--openidea-fg-strong,#fff)}
+.pm-del svg,.pm-edit svg{width:13px;height:13px}
 .pm-child{padding-left:22px}
 .pm-child2{padding-left:42px;opacity:.7}
 .pm-child2:hover{background:transparent}
@@ -139,9 +168,12 @@ var ICO_STACK='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke
 var ICO_TRASH='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5 5.2 13c.03.55.45 1 1 1h3.6c.55 0 .97-.45 1-1l.7-8.5M6.5 7v4.5M9.5 7v4.5"/></svg>';
 var ICO_REFRESH='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>';
 var ICO_PLUS='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3v10M3 8h10"/></svg>';
-var PM_DATA={workspaces:[],projects:[]};
+var ICO_EDIT='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M11.2 2.8 13.2 4.8 6.2 11.8H4.2v-2z"/><path d="M9.8 4.2 11.8 6.2"/></svg>';
+var PM_DATA={workspaces:[],projects:[],showPath:false};
 var PM_OPEN={};               // workspace name → expanded (page-local, not persisted)
-function pmSetData(d){PM_DATA=d;PM_OPEN={};pmRender();}
+var PM_SHOW_PATH=false;       // project rows show the full path after the name
+function pmSetData(d){PM_DATA=d;PM_OPEN={};PM_SHOW_PATH=!!d.showPath;pmRender();}
+function pmTogglePath(){PM_SHOW_PATH=!PM_SHOW_PATH;pm("show-path",{on:PM_SHOW_PATH});pmRender();}
 function pmRender(){
   var f=document.getElementById("pm-filter").value.trim().toLowerCase();
   var fOn=f.length>0;
@@ -157,9 +189,9 @@ function pmRender(){
       +'<button class="pm-chev" onclick="event.stopPropagation();pmToggle(\''+pmJs(ws.name)+'\')">'+(open?"▾":"▸")+'</button>'
       +'<span class="pm-ico pm-ws-ico">'+ICO_STACK+'</span>'
       +'<span class="pm-name">'+pmEsc(ws.name)+'</span>'
-      +'<span class="pm-badge">'+ws.children.length+'</span>'
+      +'<button class="pm-edit" title="编辑工作区" onclick="event.stopPropagation();pm(\'ws-edit\',{name:\''+pmJs(ws.name)+'\'})">'+ICO_EDIT+'</button>'
       +'<button class="pm-del" title="删除工作区（删除 worktree 文件夹及创建的分支）" onclick="event.stopPropagation();pm(\'ws-delete\',{name:\''+pmJs(ws.name)+'\'})">'+ICO_TRASH+'</button>'
-      +'<span class="pm-open">打开 ↗</span></div>';
+      +'</div>';
     // Children are always rendered (hidden when collapsed), so toggling only
     // flips display — no DOM rebuild, no flicker.
     wsHtml+='<div class="pm-kids" id="pm-kids-'+pmAttr(ws.name)+'" style="display:'+(open?"block":"none")+'">'
@@ -168,13 +200,17 @@ function pmRender(){
   });
   html+='<div class="pm-group">Workspaces<span class="btns"><button class="pm-tbtn" title="New Workspace" onclick="pm(\'new-workspace\')">'+ICO_STACK+'</button></span></div>'+wsHtml;
   var projHtml="";
-  var projects=PM_DATA.projects.filter(function(p){return !fOn||p.toLowerCase().includes(f);});
-  projects.forEach(function(path){
+  var projects=PM_DATA.projects.filter(function(p){return !fOn||p.path.toLowerCase().includes(f);});
+  projects.forEach(function(p){
+    var path=p.path;
     var name=path.split("/").pop();
-    projHtml+='<div class="pm-row pm-child click" onclick="pm(\'open\',{path:\''+pmJs(path)+'\'})" title="打开项目">'
-      +'<span class="pm-ico">'+ICO_FOLDER+'</span><span class="pm-name">'+pmEsc(name)+'</span></div>';
+    projHtml+='<div class="pm-row pm-child click'+(PM_SHOW_PATH?' with-path':'')+'" onclick="pm(\'open\',{path:\''+pmJs(path)+'\'})" title="'+pmEsc(path)+'">'
+      +'<span class="pm-ico">'+ICO_FOLDER+'</span><span class="pm-name">'+pmEsc(name)+'</span>'
+      +(PM_SHOW_PATH?'<span class="pm-path">'+pmEsc(path)+'</span>':'')
+      +(p.removable?'<button class="pm-del always" title="从列表移除" onclick="event.stopPropagation();pm(\'remove\',{path:\''+pmJs(path)+'\'})">'+ICO_TRASH+'</button>':'')
+      +'</div>';
   });
-  html+='<div style="height:6px"></div><div class="pm-group">Projects<span class="btns"><button class="pm-tbtn" title="Refresh" onclick="pm(\'refresh\')">'+ICO_REFRESH+'</button><button class="pm-tbtn" title="Add Project" onclick="pm(\'add\')">'+ICO_PLUS+'</button></span></div>'+projHtml;
+  html+='<div class="pm-sep"></div><div class="pm-group">Projects<span class="btns"><button class="pm-switch'+(PM_SHOW_PATH?' on':'')+'" role="switch" aria-checked="'+(PM_SHOW_PATH?'true':'false')+'" title="显示项目路径" onclick="event.stopPropagation();pmTogglePath()"><span class="knob"></span></button><button class="pm-tbtn" title="Refresh" onclick="pm(\'refresh\')">'+ICO_REFRESH+'</button><button class="pm-tbtn" title="Add Project" onclick="pm(\'add\')">'+ICO_PLUS+'</button></span></div>'+projHtml;
   if(fOn&&wsCount===0&&projects.length===0)html+='<div class="pm-empty">No matches.</div>';
   document.getElementById("pm-list").innerHTML=html;
 }
@@ -202,10 +238,19 @@ function pmJs(s){return String(s).replace(/\\/g,"\\\\").replace(/'/g,"\\'");}
 /// frame.
 ///
 /// `workspaces` are the saved workspaces; `projects` is the full (unfiltered)
-/// project list — filtering happens in the page.
-pub fn render_projects_html(workspaces: &[Workspace], projects: &[Project]) -> String {
+/// project list — filtering happens in the page. `removable` is the set of
+/// paths that were added by hand and are not in the current scan; those rows
+/// get a remove button. `show_path` is the persisted Projects-header switch:
+/// when on, each project row shows its full path immediately after the name.
+pub fn render_projects_html(
+    workspaces: &[Workspace],
+    projects: &[Project],
+    removable: &std::collections::HashSet<String>,
+    show_path: bool,
+) -> String {
     // PM_DATA: workspace children are basenames of each entry's project path
-    // (display-only); projects are full paths (the page takes the basename).
+    // (display-only); projects carry the full path (the page takes the
+    // basename) and whether the row can be removed from the list.
     let ws_json: Vec<serde_json::Value> = workspaces
         .iter()
         .map(|ws| {
@@ -213,11 +258,14 @@ pub fn render_projects_html(workspaces: &[Workspace], projects: &[Project]) -> S
             serde_json::json!({ "name": ws.name, "children": kids })
         })
         .collect();
-    let proj_paths: Vec<String> = projects.iter().map(|p| p.path.clone()).collect();
-    let data = serde_json::json!({ "workspaces": ws_json, "projects": proj_paths });
+    let proj_json: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|p| serde_json::json!({ "path": p.path, "removable": removable.contains(&p.path) }))
+        .collect();
+    let data = serde_json::json!({ "workspaces": ws_json, "projects": proj_json, "showPath": show_path });
 
     format!(
-        "{}<div class=\"pm-filter\"><svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><circle cx=\"7\" cy=\"7\" r=\"4.5\"/><path d=\"M10.5 10.5 14 14\"/></svg><input id=\"pm-filter\" placeholder=\"Filter workspaces & projects…\" oninput=\"pmRender()\"/></div><div id=\"pm-list\"></div><script>pmSetData({});pmRender()</script>",
+        "{}<div class=\"pm-filter\"><svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><circle cx=\"7\" cy=\"7\" r=\"4.5\"/><path d=\"M10.5 10.5 14 14\"/></svg><input id=\"pm-filter\" placeholder=\"Filter workspaces & projects…\" oninput=\"pmRender()\" autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"/></div><div id=\"pm-list\"></div><script>pmSetData({});pmRender()</script>",
         head(), data
     )
 }
@@ -241,8 +289,12 @@ mod tests {
     fn decode_projects_messages() {
         assert_eq!(Message::decode(r#"{"t":"open","path":"/a"}"#), Some(Message::Open { path: "/a".into() }));
         assert_eq!(Message::decode(r#"{"t":"add"}"#), Some(Message::Add));
+        assert_eq!(Message::decode(r#"{"t":"remove","path":"/opt/x"}"#), Some(Message::Remove { path: "/opt/x".into() }));
         assert_eq!(Message::decode(r#"{"t":"new-workspace"}"#), Some(Message::NewWorkspace));
+        assert_eq!(Message::decode(r#"{"t":"ws-edit","name":"ws1"}"#), Some(Message::WsEdit { name: "ws1".into() }));
         assert_eq!(Message::decode(r#"{"t":"refresh"}"#), Some(Message::Refresh));
+        assert_eq!(Message::decode(r#"{"t":"show-path","on":true}"#), Some(Message::ShowPath { on: true }));
+        assert_eq!(Message::decode(r#"{"t":"show-path"}"#), Some(Message::ShowPath { on: false }));
         assert_eq!(Message::decode(r#"{"t":"ws-open","name":"ws1"}"#), Some(Message::WsOpen { name: "ws1".into() }));
         assert_eq!(
             Message::decode(r#"{"t":"ws-delete","name":"ws1"}"#),
@@ -253,6 +305,15 @@ mod tests {
             Some(Message::WsDelete { name: "ws1".into(), confirmed: true })
         );
         assert_eq!(Message::decode(r#"{"t":"ready"}"#), Some(Message::Ready));
+        assert_eq!(
+            Message::decode(r#"{"t":"update","originalName":"ws","name":"ws2","open":false,"entries":[{"path":"/r/a","name":"a","worktree":true,"branch":"a-ws"}]}"#),
+            Some(Message::Update {
+                original_name: "ws".into(),
+                name: "ws2".into(),
+                open: false,
+                entries: vec![CreateEntry { path: "/r/a".into(), name: "a".into(), worktree: true, branch: "a-ws".into() }],
+            })
+        );
     }
 
     #[test]
@@ -302,7 +363,7 @@ mod tests {
     fn render_projects_no_top_toolbar_buttons_in_group_headers() {
         // 顶部 toolbar 已删除;三个按钮作为 JS 模板随分组标题生成;
         // 数量徽标 (.ct) 不再出现;两个分组常驻。
-        let html = render_projects_html(&[], &[]);
+        let html = render_projects_html(&[], &[], &std::collections::HashSet::new(), false);
         assert!(!html.contains("pm-toolbar"), "no top toolbar");
         assert!(!html.contains("pm-spacer"), "no spacer");
         assert!(!html.contains("class=\"ct\""), "no count badges");
@@ -311,12 +372,17 @@ mod tests {
         assert!(html.contains("pm(\\'refresh\\')"), "refresh handler in JS");
         assert!(html.contains("pm(\\'add\\')"), "add handler in JS");
         assert!(html.contains("pm(\\'new-workspace\\')"), "new-workspace handler in JS");
+        assert!(html.contains("pm(\\'ws-edit\\'"), "workspace rows post an edit message");
+        assert!(html.contains("编辑工作区"), "edit button title on workspace rows");
+        assert!(html.contains("pm-sep"), "divider between Workspaces and Projects");
+        assert!(!html.contains("pm-badge"), "no project-count badge on workspace rows");
+        assert!(!html.contains("打开 ↗"), "no open hint on workspace hover");
     }
 
     #[test]
     fn render_projects_groups_persist_when_empty() {
         // 即使两个列表都为空,分组标题与按钮模板也必须出现(JS 渲染)。
-        let html = render_projects_html(&[], &[]);
+        let html = render_projects_html(&[], &[], &std::collections::HashSet::new(), false);
         assert!(html.contains("Workspaces"), "Workspaces header always present");
         assert!(html.contains("Projects"), "Projects header always present");
     }
@@ -330,14 +396,49 @@ mod tests {
             created_at: 0,
             entries: vec![WorkspaceEntry { project_path: "/r/a".into(), worktree_dir: None, branch: None, create_branch: false }],
         };
-        let html = render_projects_html(&[ws], &[p("/r/b")]);
+        let html = render_projects_html(&[ws], &[p("/r/b")], &std::collections::HashSet::new(), false);
         assert!(html.contains("id=\"pm-list\""), "empty list container");
         assert!(html.contains("pmSetData("), "data embedded for the page");
         assert!(html.contains("\"name\":\"ws1\""), "workspace name in data");
         assert!(html.contains("\"children\":[\"a\"]"), "children are entry basenames");
-        assert!(html.contains("\"projects\":[\"/r/b\"]"), "project paths in data");
+        assert!(html.contains("\"path\":\"/r/b\""), "project paths in data");
+        assert!(html.contains("\"removable\":false"), "scanned projects are not removable");
         assert!(html.contains("oninput=\"pmRender()\""), "filter renders locally, no message");
         assert!(html.contains("pmToggle("), "expand/collapse is page-local");
         assert!(!html.contains("ws-expand"), "no expand round-trip");
+        assert!(html.contains("pm(\\'remove\\'"), "manual rows post a remove message");
+    }
+
+    #[test]
+    fn render_projects_marks_manual_paths_removable() {
+        let mut removable = std::collections::HashSet::new();
+        removable.insert("/opt/other".into());
+        let html = render_projects_html(&[], &[p("/opt/other")], &removable, false);
+        assert!(html.contains("\"path\":\"/opt/other\""), "manual path in data");
+        assert!(html.contains("\"removable\":true"), "manual-only projects can be removed");
+        assert!(html.contains("从列表移除"), "remove button title in the row template");
+        assert!(html.contains("pm-del always"), "manual-project trash stays visible");
+        assert!(html.contains(".pm-del.always{visibility:visible}"), "always-visible trash style");
+    }
+
+    #[test]
+    fn filter_input_disables_autocapitalize_and_spellcheck() {
+        let html = render_projects_html(&[], &[], &std::collections::HashSet::new(), false);
+        assert!(html.contains("autocapitalize=\"none\""), "filter does not auto-capitalize");
+        assert!(html.contains("autocorrect=\"off\""), "filter does not autocorrect");
+        assert!(html.contains("spellcheck=\"false\""), "filter does not spellcheck");
+        assert!(html.contains("autocomplete=\"off\""), "filter does not autocomplete");
+    }
+
+    #[test]
+    fn projects_header_has_path_switch_and_embeds_show_path() {
+        let html = render_projects_html(&[], &[p("/r/b")], &std::collections::HashSet::new(), true);
+        assert!(html.contains("pm-switch"), "Projects header has a path switch");
+        assert!(html.contains("pmTogglePath("), "switch toggles path display in the page");
+        assert!(html.contains("\"showPath\":true"), "persisted show-path flag is embedded");
+        assert!(html.contains("pm-path"), "row template can render the path after the name");
+        assert!(html.contains(".pm-row.with-path .pm-name{flex:0 1 auto}"), "name does not stretch when path is shown");
+        assert!(html.contains("text-align:left"), "path is left-aligned after the name");
+        assert!(html.contains("show-path"), "toggle persists via a plugin message");
     }
 }

@@ -1,5 +1,5 @@
 use crate::model::{CreateEntry, Project};
-use crate::{manual, scanner, settings, store, ui};
+use crate::{manual, scanner, settings, store, ui, workspace_file};
 use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, host};
 
@@ -28,6 +28,10 @@ const VIEW_ID: &str = "projects";
 /// closing it (Cancel, Escape, title-bar ✕) delivers `ViewEvent::closed()`.
 const DIALOG_ID: &str = "create-workspace-dialog";
 
+/// Same page as create, opened from a workspace row's edit button. `ready`
+/// is answered with the saved workspace so the form is prefilled.
+const EDIT_DIALOG_ID: &str = "edit-workspace-dialog";
+
 /// Command entry called by [`Plugin::run_command`](openidea_plugin::Plugin::run_command).
 ///
 /// `refresh` forces a rescan; `create-workspace` opens the dialog.
@@ -39,7 +43,8 @@ pub fn handle_command(main: &mut crate::Main, id: &str, _ctx: &Invocation) -> Re
             Ok(None)
         }
         "create-workspace" => {
-            open_dialog()?;
+            main.editing_workspace = None;
+            open_dialog(DIALOG_ID)?;
             Ok(None)
         }
         _ => Err(Error::NotFound(format!("command {id}"))),
@@ -69,7 +74,13 @@ impl Views for crate::Main {
         Ok(match &self.state {
             ViewState::Loading => View::message("Loading…"),
             ViewState::Projects { items, workspaces, failures } => {
-                let view = View::new(Body::Html(ui::render_projects_html(workspaces, items)));
+                let removable = removable_manual_paths();
+                let view = View::new(Body::Html(ui::render_projects_html(
+                    workspaces,
+                    items,
+                    &removable,
+                    store::show_project_path(),
+                )));
                 if failures.is_empty() {
                     view
                 } else {
@@ -80,12 +91,18 @@ impl Views for crate::Main {
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, _ctx: &Invocation) -> Result<(), Error> {
-        if view == DIALOG_ID {
-            return handle_dialog_event(self, event);
+        if view == DIALOG_ID || view == EDIT_DIALOG_ID {
+            return handle_dialog_event(self, view, event);
         }
+        let mut refresh = true;
         match event {
             ViewEvent::Message(raw) => {
                 if let Some(msg) = ui::Message::decode(&raw) {
+                    // The path switch updates the page immediately; skip the
+                    // full re-render so the filter text and expand state stay.
+                    if matches!(msg, ui::Message::ShowPath { .. }) {
+                        refresh = false;
+                    }
                     handle_message(self, msg)?;
                 }
             }
@@ -93,28 +110,38 @@ impl Views for crate::Main {
             // which the Html pane replaced; ignore them.
             _ => {}
         }
-        host::refresh_view(VIEW_ID);
+        if refresh {
+            host::refresh_view(VIEW_ID);
+        }
         Ok(())
     }
 }
 
-/// Events of the create-workspace dialog. The page owns the draft state; the
-/// plugin only answers `ready` with the project list and runs the final
-/// `create` payload. Dialog messages must not `refresh_view(VIEW_ID)` — the
-/// projects pane did not change.
-fn handle_dialog_event(main: &mut crate::Main, event: ViewEvent) -> Result<(), Error> {
+/// Events of the create / edit workspace dialog. The page owns the draft
+/// state; the plugin answers `ready` with the project list (and, in edit
+/// mode, the saved workspace) and runs the final `create` / `update`
+/// payload. `ready` / close leave the projects pane alone; a successful
+/// create or update refreshes the pane.
+fn handle_dialog_event(main: &mut crate::Main, view: &str, event: ViewEvent) -> Result<(), Error> {
     match event {
         ViewEvent::Message(raw) => {
             if let Some(msg) = ui::Message::decode(&raw) {
                 match msg {
                     ui::Message::Ready => {
-                        let (items, _failures) = all_projects();
-                        let names: Vec<String> = crate::store::load_workspaces().into_iter().map(|w| w.name).collect();
-                        let payload = serde_json::json!({ "t": "init", "projects": items, "workspaceNames": names });
-                        host::post_view_message(DIALOG_ID, &payload.to_string())?;
+                        host::post_view_message(view, &dialog_init_payload(main, None).to_string())?;
                     }
                     ui::Message::Create { name, open, entries } => {
                         create_workspace(main, name, open, entries)?;
+                        // The projects pane still shows the pre-create list
+                        // until the host re-renders it from the new state.
+                        host::refresh_view(VIEW_ID);
+                    }
+                    ui::Message::Update { original_name, name, open, entries } => {
+                        update_workspace(main, original_name, name, open, entries)?;
+                        host::refresh_view(VIEW_ID);
+                    }
+                    ui::Message::Add => {
+                        add_project_from_dialog(main, view)?;
                     }
                     // Projects-pane-only messages are not dialog business;
                     // ignore them instead of acting on a stale frame.
@@ -124,9 +151,44 @@ fn handle_dialog_event(main: &mut crate::Main, event: ViewEvent) -> Result<(), E
         }
         // Closed by Cancel, Escape or the title-bar ✕: the page owned the
         // draft, so there is nothing to clean up.
-        _ => {}
+        _ => {
+            main.editing_workspace = None;
+        }
     }
     Ok(())
+}
+
+/// Init payload for the create / edit dialog. Edit mode includes the saved
+/// workspace so the page can prefill name, membership, mode, and branch.
+fn dialog_init_payload(main: &crate::Main, select: Option<&str>) -> serde_json::Value {
+    let (items, _failures) = all_projects();
+    let workspaces = store::load_workspaces();
+    let editing = main.editing_workspace.as_deref().and_then(|name| workspaces.iter().find(|w| w.name == name));
+    let names: Vec<String> = workspaces
+        .iter()
+        .map(|w| w.name.clone())
+        .filter(|n| editing.map(|ws| n != &ws.name).unwrap_or(true))
+        .collect();
+    let mut payload = serde_json::json!({ "t": "init", "projects": items, "workspaceNames": names });
+    if let Some(ws) = editing {
+        let entries: Vec<serde_json::Value> = ws
+            .entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "path": e.project_path,
+                    "name": ui::basename(&e.project_path),
+                    "worktree": e.worktree_dir.is_some(),
+                    "branch": e.branch.clone().unwrap_or_default(),
+                })
+            })
+            .collect();
+        payload["edit"] = serde_json::json!({ "name": ws.name, "entries": entries });
+    }
+    if let Some(path) = select {
+        payload["select"] = serde_json::Value::String(path.to_string());
+    }
+    payload
 }
 
 fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error> {
@@ -140,8 +202,16 @@ fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error>
         ui::Message::Add => {
             add_project(main)?;
         }
+        ui::Message::Remove { path } => {
+            remove_manual_project(main, &path)?;
+        }
         ui::Message::NewWorkspace => {
-            open_dialog()?;
+            main.editing_workspace = None;
+            open_dialog(DIALOG_ID)?;
+        }
+        ui::Message::WsEdit { name } => {
+            main.editing_workspace = Some(name);
+            open_dialog(EDIT_DIALOG_ID)?;
         }
         ui::Message::WsOpen { name } => {
             open_workspace(name);
@@ -153,18 +223,21 @@ fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error>
                 confirm_delete(main, name)?;
             }
         }
+        ui::Message::ShowPath { on } => {
+            store::set_show_project_path(on)?;
+        }
         // Filter typing and expand/collapse never reach the plugin: the page
         // handles them locally over embedded data. Dialog-only messages have
         // no meaning on the projects pane.
-        ui::Message::Ready | ui::Message::Create { .. } => {}
+        ui::Message::Ready | ui::Message::Create { .. } | ui::Message::Update { .. } => {}
     }
     Ok(())
 }
 
-/// Open the create-workspace dialog in the invoking window. The page requests
-/// the project list itself (`ready` → `init`), so no state is staged here.
-fn open_dialog() -> Result<(), Error> {
-    host::reveal_view(DIALOG_ID)
+/// Open a workspace dialog in the invoking window. The page requests
+/// the project list itself (`ready` → `init`).
+fn open_dialog(id: &str) -> Result<(), Error> {
+    host::reveal_view(id)
 }
 
 /// Re-scan the fixed `~/code_project` root, merge in manually-added projects,
@@ -176,12 +249,22 @@ fn refresh_state() -> ViewState {
     ViewState::Projects { items, workspaces, failures }
 }
 
-/// Open every project in a saved workspace, each in a new window.
+/// Open a saved workspace as a real OpenIdea workspace: rewrite
+/// `.openidea/workspace.json` from the stored entries (so older records
+/// become openable folders), then `open_project` that folder in a new window.
+/// If the manifest cannot be written, fall back to opening each entry's
+/// directory so the user still gets the projects.
 fn open_workspace(name: String) {
-    if let Some(ws) = store::load_workspaces().into_iter().find(|w| w.name == name) {
-        for e in &ws.entries {
-            let _ = host::open_project(&e.project_path, true);
-        }
+    let Some(ws) = store::load_workspaces().into_iter().find(|w| w.name == name) else {
+        return;
+    };
+    if workspace_file::write_manifest(&ws.name, &ws.entries).is_ok() {
+        let _ = host::open_project(&workspace_file::workspace_dir(&ws.name), true);
+        return;
+    }
+    for e in &ws.entries {
+        let dir = workspace_file::entry_root(e);
+        let _ = host::open_project(&dir, true);
     }
 }
 
@@ -195,7 +278,8 @@ fn confirm_delete(main: &mut crate::Main, name: String) -> Result<(), Error> {
         "Delete workspace",
         &format!(
             "Delete workspace '{name}'?\n\nThis removes its worktree folders (all files inside), \
-             the branches it created with -b, and the saved record. This cannot be undone."
+             the branches it created with -b, the OpenIdea workspace folder, and the saved record. \
+             This cannot be undone."
         ),
     )?;
     if ok {
@@ -205,11 +289,12 @@ fn confirm_delete(main: &mut crate::Main, name: String) -> Result<(), Error> {
 }
 
 /// Delete a saved workspace: run `git worktree remove --force` + `git branch
-/// -D` for each worktree entry (open-mode entries have no artifacts), drop the
-/// workspace from storage, notify, and refresh. Entries whose git step fails
-/// are reported; a workspace with any failure keeps its record so the user can
-/// retry. Storage is removed only when every entry succeeded (or had no
-/// artifacts), so a partially-deleted workspace stays visible.
+/// -D` for each worktree entry (open-mode entries have no artifacts), remove
+/// the OpenIdea workspace folder, drop the workspace from storage, notify,
+/// and refresh. Entries whose git step fails are reported; a workspace with
+/// any failure keeps its record so the user can retry. Storage is removed
+/// only when every entry succeeded (or had no artifacts), so a
+/// partially-deleted workspace stays visible.
 fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
     let mut all = store::load_workspaces();
     let Some(ws) = all.iter().find(|w| w.name == name).cloned() else {
@@ -233,6 +318,12 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
                 break;
             }
             failures.push((e.project_path.clone(), err.to_string()));
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        if let Err(rm_err) = workspace_file::remove_workspace_dir(&name) {
+            failures.push((workspace_file::workspace_dir(&name), rm_err.to_string()));
             all_ok = false;
         }
     }
@@ -264,13 +355,13 @@ fn notify_delete_result(name: &str, failures: &[(String, String)]) {
             openidea_plugin::NotificationLevel::Warning,
         )
     };
-    host::notify(level, "Project Manager", &body);
+    host::notify(level, "Project Workspace", &body);
 }
 
-/// Run git for each dialog entry (in its own repo via `git -C`), persist the
+/// Run git for each dialog entry (in its own repo via `git -C`), write an
+/// OpenIdea workspace folder (`.openidea/workspace.json`), persist the
 /// successful workspace, notify, and — when `open` is set ("保存并打开") —
-/// open each successful entry's directory (the worktree dir in worktree mode,
-/// the original project otherwise) in its own window.
+/// open that workspace folder in a new window.
 ///
 /// Worktree-mode entries require a branch name; an empty one is rejected as a
 /// failure (the dialog disables its buttons, so this only guards against a
@@ -291,27 +382,265 @@ fn create_workspace(main: &mut crate::Main, name: String, open: bool, entries: V
             break;
         }
         task.report(i as u32, Some(total), Some(&ce.name));
-        if ce.worktree && ce.branch.trim().is_empty() {
-            failures.push((ce.name.clone(), "branch name is required for worktree mode".into()));
-            continue;
-        }
-        let entry = ce.to_entry(&name);
-        // `origin/<default>` matters only for a brand-new branch; other shapes
-        // start from whatever git picks by itself.
-        let base = if entry.create_branch {
-            crate::git::remote_default(&entry.project_path, &task)
-        } else {
-            None
-        };
-        let action = crate::git::plan(&entry, base.as_deref());
-        match crate::git::run(&action, &entry.project_path, &task) {
-            Ok(()) => ok_entries.push(entry),
+        match apply_dialog_entry(&name, ce, &task) {
+            Ok(entry) => ok_entries.push(entry),
             Err(Error::Cancelled) => break,
             Err(e) => failures.push((ce.name.clone(), e.to_string())),
         }
     }
     persist_and_notify(&name, open, ok_entries, failures);
     main.state = refresh_state();
+    Ok(())
+}
+
+/// Turn one dialog row into a persisted entry, running git for worktree mode.
+fn apply_dialog_entry(
+    ws_name: &str,
+    ce: &CreateEntry,
+    task: &host::Task,
+) -> Result<crate::model::WorkspaceEntry, Error> {
+    if ce.worktree && ce.branch.trim().is_empty() {
+        return Err(Error::Invalid("branch name is required for worktree mode".into()));
+    }
+    let mut ce = ce.clone();
+    ce.branch = ce.branch.trim().to_string();
+    let entry = ce.to_entry(ws_name);
+    // `origin/<default>` matters only for a brand-new branch; other shapes
+    // start from whatever git picks by itself.
+    let base = if entry.create_branch {
+        crate::git::remote_default(&entry.project_path, task)
+    } else {
+        None
+    };
+    let action = crate::git::plan(&entry, base.as_deref());
+    crate::git::run(&action, &entry.project_path, task)?;
+    Ok(entry)
+}
+
+/// Whether a saved entry still matches the dialog row (same project, mode,
+/// and worktree branch). Unchanged rows skip git on update.
+fn entry_matches_dialog(old: &crate::model::WorkspaceEntry, ce: &CreateEntry) -> bool {
+    if old.project_path != ce.path {
+        return false;
+    }
+    match (old.worktree_dir.is_some(), ce.worktree) {
+        (false, false) => true,
+        (true, true) => old.branch.as_deref().unwrap_or("") == ce.branch.trim(),
+        _ => false,
+    }
+}
+
+/// True when this worktree lives under `<workspaces_root>/<ws_name>/…` and
+/// should move with a workspace rename. Legacy bare dirs beside the project
+/// stay where they were created.
+fn worktree_follows_workspace(entry: &crate::model::WorkspaceEntry, ws_name: &str) -> bool {
+    entry
+        .worktree_dir
+        .as_deref()
+        .is_some_and(|dir| dir == ws_name || dir.starts_with(&format!("{ws_name}/")))
+}
+
+/// Apply dialog edits to a saved workspace: drop removed rows (and their
+/// worktrees), create newly added or reconfigured rows, then rename by
+/// moving remaining worktrees when the name changed.
+fn update_workspace(
+    main: &mut crate::Main,
+    original_name: String,
+    name: String,
+    open: bool,
+    entries: Vec<CreateEntry>,
+) -> Result<(), Error> {
+    main.editing_workspace = None;
+    let name = name.trim().to_string();
+    if original_name.is_empty() || name.is_empty() || entries.is_empty() {
+        return Ok(());
+    }
+    let mut all = store::load_workspaces();
+    let Some(old) = all.iter().find(|w| w.name == original_name).cloned() else {
+        return Ok(());
+    };
+    if name != original_name && all.iter().any(|w| w.name == name) {
+        host::notify(
+            openidea_plugin::NotificationLevel::Warning,
+            "Project Workspace",
+            &format!("Workspace '{name}' already exists."),
+        );
+        return Ok(());
+    }
+
+    let task = host::begin_task("Updating workspace", true);
+    let mut next_entries = Vec::new();
+    let mut failures = Vec::new();
+    let total = (old.entries.len() + entries.len()) as u32;
+    let mut step = 0u32;
+
+    for old_entry in &old.entries {
+        if task.is_cancelled() {
+            break;
+        }
+        task.report(step, Some(total), Some(&old_entry.project_path));
+        step += 1;
+        let wanted = entries.iter().find(|ce| ce.path == old_entry.project_path);
+        match wanted {
+            None => match crate::git::delete(old_entry, &old_entry.project_path, &task) {
+                Ok(()) => {}
+                Err(Error::Cancelled) => {
+                    next_entries.push(old_entry.clone());
+                    break;
+                }
+                Err(e) => {
+                    failures.push((ui::basename(&old_entry.project_path), e.to_string()));
+                    next_entries.push(old_entry.clone());
+                }
+            },
+            Some(ce) if entry_matches_dialog(old_entry, ce) => {
+                next_entries.push(old_entry.clone());
+            }
+            Some(ce) => match crate::git::delete(old_entry, &old_entry.project_path, &task) {
+                Ok(()) => match apply_dialog_entry(&original_name, ce, &task) {
+                    Ok(entry) => next_entries.push(entry),
+                    Err(Error::Cancelled) => break,
+                    Err(e) => failures.push((ce.name.clone(), e.to_string())),
+                },
+                Err(Error::Cancelled) => {
+                    next_entries.push(old_entry.clone());
+                    break;
+                }
+                Err(e) => {
+                    failures.push((ce.name.clone(), e.to_string()));
+                    next_entries.push(old_entry.clone());
+                }
+            },
+        }
+    }
+
+    for ce in &entries {
+        if task.is_cancelled() {
+            break;
+        }
+        if old.entries.iter().any(|e| e.project_path == ce.path) {
+            continue;
+        }
+        task.report(step, Some(total), Some(&ce.name));
+        step += 1;
+        match apply_dialog_entry(&original_name, ce, &task) {
+            Ok(entry) => next_entries.push(entry),
+            Err(Error::Cancelled) => break,
+            Err(e) => failures.push((ce.name.clone(), e.to_string())),
+        }
+    }
+
+    let mut final_name = original_name.clone();
+    if name != original_name && !task.is_cancelled() {
+        match rename_workspace_worktrees(&original_name, &name, &mut next_entries, &task) {
+            Ok(()) => final_name = name.clone(),
+            Err(e) => failures.push((name.clone(), e.to_string())),
+        }
+    }
+
+    if next_entries.is_empty() {
+        host::notify(
+            openidea_plugin::NotificationLevel::Warning,
+            "Project Workspace",
+            &format!("Workspace '{original_name}' was not updated: no projects remain."),
+        );
+        main.state = refresh_state();
+        return Ok(());
+    }
+
+    if let Some(slot) = all.iter_mut().find(|w| w.name == original_name) {
+        slot.name = final_name.clone();
+        slot.entries = next_entries.clone();
+    }
+    let _ = store::save_workspaces(&all);
+
+    let wrote_manifest = match workspace_file::write_manifest(&final_name, &next_entries) {
+        Ok(()) => true,
+        Err(write_err) => {
+            host::notify(
+                openidea_plugin::NotificationLevel::Warning,
+                "Project Workspace",
+                &format!(
+                    "Workspace '{final_name}' was saved, but writing .openidea/workspace.json failed: {write_err}"
+                ),
+            );
+            false
+        }
+    };
+    if final_name != original_name {
+        let leftover = next_entries.iter().any(|e| worktree_follows_workspace(e, &original_name));
+        if !leftover {
+            if let Err(rm_err) = workspace_file::remove_workspace_dir(&original_name) {
+                failures.push((workspace_file::workspace_dir(&original_name), rm_err.to_string()));
+            }
+        }
+    }
+    if open {
+        if wrote_manifest {
+            let _ = host::open_project(&workspace_file::workspace_dir(&final_name), true);
+        } else {
+            for e in &next_entries {
+                let _ = host::open_project(&workspace_file::entry_root(e), true);
+            }
+        }
+    }
+
+    let body = if failures.is_empty() {
+        format!("Workspace '{final_name}' updated.")
+    } else {
+        format!(
+            "Workspace '{final_name}' updated with {} failure(s):\n{}",
+            failures.len(),
+            failures.iter().map(|(n, e)| format!("• {n}: {e}")).collect::<Vec<_>>().join("\n")
+        )
+    };
+    host::notify(
+        if failures.is_empty() {
+            openidea_plugin::NotificationLevel::Info
+        } else {
+            openidea_plugin::NotificationLevel::Warning
+        },
+        "Project Workspace",
+        &body,
+    );
+    main.state = refresh_state();
+    Ok(())
+}
+
+/// Move every worktree that lives under the old workspace folder into the
+/// new one, then rewrite those entries' `worktree_dir`. On any failure,
+/// previously moved trees are moved back and the original name is kept.
+fn rename_workspace_worktrees(
+    old_name: &str,
+    new_name: &str,
+    entries: &mut [crate::model::WorkspaceEntry],
+    task: &host::Task,
+) -> Result<(), Error> {
+    let new_dir = workspace_file::workspace_dir(new_name);
+    let mkdir = host::run_process("mkdir", &["-p".into(), new_dir], None)?;
+    if mkdir.status != Some(0) {
+        return Err(Error::Failed(format!("mkdir -p for workspace '{new_name}' failed")));
+    }
+    let mut moved: Vec<(usize, String, String)> = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if !worktree_follows_workspace(entry, old_name) {
+            continue;
+        }
+        let from = workspace_file::entry_root(entry);
+        let project = ui::basename(&entry.project_path);
+        let to = format!("{}/{}", workspace_file::workspace_dir(new_name), project);
+        if let Err(e) = crate::git::move_worktree(&entry.project_path, &from, &to, task) {
+            for (j, old_path, new_path) in moved.iter().rev() {
+                let _ = crate::git::move_worktree(&entries[*j].project_path, new_path, old_path, task);
+            }
+            return Err(e);
+        }
+        moved.push((i, from, to));
+    }
+    for (i, _, _) in &moved {
+        let project = ui::basename(&entries[*i].project_path);
+        entries[*i].worktree_dir = Some(format!("{new_name}/{project}"));
+    }
     Ok(())
 }
 
@@ -330,16 +659,29 @@ fn persist_and_notify(
         let mut all = store::load_workspaces();
         all.push(ws.clone());
         let _ = store::save_workspaces(&all);
+        let wrote_manifest = match workspace_file::write_manifest(name, &ws.entries) {
+            Ok(()) => true,
+            Err(write_err) => {
+                host::notify(
+                    openidea_plugin::NotificationLevel::Warning,
+                    "Project Workspace",
+                    &format!(
+                        "Workspace '{name}' was saved, but writing .openidea/workspace.json failed: {write_err}"
+                    ),
+                );
+                false
+            }
+        };
         if open {
-            for e in &ws.entries {
-                // Worktree mode opens the new worktree dir; open mode opens the
-                // original project. Failures to open don't undo the save.
-                let dir = e
-                    .worktree_dir
-                    .as_deref()
-                    .map(|rel| crate::git::worktree_dir_abs(rel, &e.project_path))
-                    .unwrap_or_else(|| e.project_path.clone());
-                let _ = host::open_project(&dir, true);
+            // Prefer the workspace folder so OpenIdea loads every linked
+            // project in one window. Fall back to per-entry opens when the
+            // manifest could not be written.
+            if wrote_manifest {
+                let _ = host::open_project(&workspace_file::workspace_dir(name), true);
+            } else {
+                for e in &ws.entries {
+                    let _ = host::open_project(&workspace_file::entry_root(e), true);
+                }
             }
         }
     }
@@ -361,7 +703,36 @@ fn persist_and_notify(
     } else {
         openidea_plugin::NotificationLevel::Warning
     };
-    host::notify(level, "Project Manager", &body);
+    host::notify(level, "Project Workspace", &body);
+}
+
+/// Paths that appear only because the user added them via Add Project.
+/// A path that is also in the current scan stays listed after a manual
+/// remove, so it is not marked removable.
+fn removable_manual_paths() -> std::collections::HashSet<String> {
+    let (scanned, _) = scanner::scan_all(&[settings::scan_root()]);
+    let scanned: std::collections::HashSet<String> = scanned.into_iter().map(|p| p.path).collect();
+    manual::manual_projects()
+        .into_iter()
+        .map(|p| p.path)
+        .filter(|path| !scanned.contains(path))
+        .collect()
+}
+
+/// Drop a manually-added project from storage and refresh the pane.
+/// Scanned-only paths are ignored so a stale frame cannot hide a scanned
+/// project. Files on disk are left untouched.
+fn remove_manual_project(main: &mut crate::Main, path: &str) -> Result<(), Error> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(());
+    }
+    if !removable_manual_paths().contains(path) {
+        return Ok(());
+    }
+    manual::remove_manual_project(path)?;
+    main.state = refresh_state();
+    Ok(())
 }
 
 /// Pick one directory and add it as a manually-added project.
@@ -378,6 +749,25 @@ fn add_project(main: &mut crate::Main) -> Result<(), Error> {
     Ok(())
 }
 
+/// Same pick-and-persist as the Projects pane `+`, then refresh that pane and
+/// send the dialog an updated project list with `select` set so the page
+/// auto-checks the folder the user just added.
+fn add_project_from_dialog(main: &mut crate::Main, view: &str) -> Result<(), Error> {
+    let path = host::pick_directory("Pick a project folder", None)?;
+    let Some(p) = path else {
+        return Ok(());
+    };
+    let picked = p.trim().trim_end_matches('/').to_string();
+    if picked.is_empty() {
+        return Ok(());
+    }
+    manual::add_manual_project(&picked)?;
+    main.state = refresh_state();
+    host::refresh_view(VIEW_ID);
+    host::post_view_message(view, &dialog_init_payload(main, Some(&picked)).to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +776,38 @@ mod tests {
 
     fn proj(n: &str) -> Project {
         Project { path: format!("/r/{}", n), name: n.into() }
+    }
+
+    fn ok_proc() -> openidea_plugin::ProcessOutput {
+        openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() }
+    }
+
+    /// Host grants for creating / opening / deleting an OpenIdea workspace
+    /// folder. The mock treats a directory as existing only when a grant names
+    /// it or a file lives under it, so `fs.write` is granted on the manifest
+    /// directory as well as the workspaces root.
+    fn install_workspace_host(ws_name: &str) -> MockHost {
+        let root = crate::settings::workspaces_root();
+        let write_root = format!("fs.write:{root}");
+        let read_root = format!("fs.read:{root}");
+        let write_meta = format!("fs.write:{root}/{ws_name}/.openidea");
+        let mock = MockHost::install().with_capabilities(&[
+            "process:git",
+            "process:mkdir",
+            "process:rm",
+            "storage",
+            write_root.as_str(),
+            read_root.as_str(),
+            write_meta.as_str(),
+        ]);
+        mock.on_process("mkdir", |_, _| Ok(ok_proc()));
+        mock.on_process("rm", |_, _| Ok(ok_proc()));
+        mock
+    }
+
+    fn read_manifest(ws_name: &str) -> serde_json::Value {
+        let text = host::fs::read_file(&crate::workspace_file::manifest_path(ws_name)).unwrap();
+        serde_json::from_str(&text).unwrap()
     }
 
     #[test]
@@ -464,7 +886,7 @@ mod tests {
     fn new_workspace_message_reveals_dialog() {
         let _m = MockHost::install().with_capabilities(&["storage"]);
         let inv = _m.invocation();
-        let mut main = crate::Main { state: refresh_state() };
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"new-workspace"}"#.into()), &inv).unwrap();
         assert!(_m.revealed_views().iter().any(|v| v == DIALOG_ID), "dialog revealed");
         // The projects pane is untouched (still Projects, no refresh churn).
@@ -493,13 +915,52 @@ mod tests {
         assert_eq!(v["projects"][0]["name"], "a");
         assert_eq!(v["projects"][0]["path"], format!("{}/a", settings::scan_root()));
         assert_eq!(v["workspaceNames"][0], "ws1", "saved names for the duplicate check");
+        assert!(
+            !_m.refreshed_views().iter().any(|v| v == VIEW_ID),
+            "ready only feeds the dialog; the projects pane did not change"
+        );
+    }
+
+    #[test]
+    fn dialog_add_picks_persists_and_asks_page_to_select() {
+        // The Available-projects + button uses the same pick flow as the
+        // Projects pane: persist the folder, refresh the pane, and tell the
+        // dialog to auto-check the new path.
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        _m.answer_next_prompt(Some(&["/Users/x/picked"]));
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(DIALOG_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        assert!(crate::manual::manual_projects().iter().any(|p| p.path == "/Users/x/picked"));
+        let ViewState::Projects { items, .. } = &main.state else { panic!() };
+        assert!(items.iter().any(|p| p.path == "/Users/x/picked"), "Projects pane state includes the new folder");
+        assert!(_m.refreshed_views().iter().any(|v| v == VIEW_ID), "Projects pane refreshed");
+        let msgs = _m.view_messages();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, DIALOG_ID);
+        let v: serde_json::Value = serde_json::from_str(&msgs[0].1).unwrap();
+        assert_eq!(v["t"], "init");
+        assert_eq!(v["select"], "/Users/x/picked");
+        assert!(v["projects"].as_array().unwrap().iter().any(|p| p["path"] == "/Users/x/picked"));
+    }
+
+    #[test]
+    fn dialog_add_cancel_is_silent() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        _m.answer_next_prompt(None);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(DIALOG_ID, ViewEvent::Message(r#"{"t":"add"}"#.into()), &inv).unwrap();
+        assert!(crate::manual::manual_projects().is_empty());
+        assert!(_m.view_messages().is_empty());
+        assert!(_m.refreshed_views().is_empty());
     }
 
     #[test]
     fn dialog_create_runs_git_from_origin_main_and_persists() {
         // Two worktree entries: each runs fetch (ignored result), resolves
         // origin/main, then `worktree add -b <branch> <dir> origin/main`.
-        let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
+        let _m = install_workspace_host("ws");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
             Ok(openidea_plugin::ProcessOutput {
@@ -531,15 +992,29 @@ mod tests {
         assert_eq!(workspaces[0].entries.len(), 2, "both entries persisted (open entry has no git work)");
         let open_entry = workspaces[0].entries.iter().find(|e| e.project_path == "/r/b").unwrap();
         assert_eq!(open_entry.worktree_dir, None, "open mode stores no worktree");
+        let manifest = read_manifest("ws");
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["name"], "ws");
+        let projects: Vec<&str> =
+            manifest["projects"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert_eq!(projects, vec![expected_dir.as_str(), "/r/b"], "workspace.json lists worktree + open paths");
         assert_eq!(_m.notifications().len(), 1);
         assert!(_m.opened_projects().is_empty(), "open=false does not open anything");
+        assert!(
+            _m.refreshed_views().iter().any(|v| v == VIEW_ID),
+            "creating a workspace must refresh the projects pane so the new item appears"
+        );
+        assert!(
+            matches!(&main.state, ViewState::Projects { workspaces, .. } if workspaces.iter().any(|w| w.name == "ws")),
+            "in-memory state includes the new workspace"
+        );
     }
 
     #[test]
-    fn dialog_create_open_true_opens_worktree_dirs() {
-        // "保存并打开": each successful worktree entry opens its worktree dir
-        // (under the workspaces root), each open-mode entry opens the original path.
-        let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
+    fn dialog_create_open_true_opens_workspace_folder() {
+        // "保存并打开": open the OpenIdea workspace folder once, so every
+        // linked project loads in that window.
+        let _m = install_workspace_host("ws");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
             Ok(openidea_plugin::ProcessOutput {
@@ -554,11 +1029,18 @@ mod tests {
             {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
         main.handle(DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
         let opened = _m.opened_projects();
-        assert_eq!(opened.len(), 2, "both entries open in new windows");
-        let expected_dir = format!("{}/ws/a", crate::settings::workspaces_root());
-        assert!(opened.iter().any(|(p, _)| *p == expected_dir), "worktree dir opened");
-        assert!(opened.iter().any(|(p, _)| p == "/r/b"), "original project opened");
-        assert!(opened.iter().all(|(_, nw)| *nw), "each in a new window");
+        let expected_dir = crate::workspace_file::workspace_dir("ws");
+        assert_eq!(opened.len(), 1, "the workspace folder opens once");
+        assert_eq!(opened[0].0, expected_dir);
+        assert!(opened[0].1, "workspace opens in a new window");
+        assert!(
+            opened[0].0.starts_with('/'),
+            "open_project rejects a leading ~; every opened path must be absolute"
+        );
+        assert!(
+            !expected_dir.contains("/~/") && !expected_dir.starts_with("~/"),
+            "workspace dir must not keep a literal ~"
+        );
     }
 
     #[test]
@@ -566,7 +1048,7 @@ mod tests {
         // A worktree row with an empty branch name fails without running git
         // (the dialog disables its buttons, so this only guards a buggy page);
         // open-mode rows in the same payload still work.
-        let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
+        let _m = install_workspace_host("ws");
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
         });
@@ -589,7 +1071,7 @@ mod tests {
     fn dialog_create_falls_back_to_local_head_without_remote() {
         // fetch and symbolic-ref both fail: the branch starts from local HEAD
         // (no start-point argument).
-        let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
+        let _m = install_workspace_host("ws");
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(1), stdout: String::new(), stderr: "no remote".into() })
         });
@@ -633,9 +1115,174 @@ mod tests {
         // Cancel/Escape close the dialog; the page owned the draft, so a
         // closed event is a no-op.
         let _m = MockHost::install().with_capabilities(&["storage"]);
-        let mut main = crate::Main { state: refresh_state() };
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
         main.handle(DIALOG_ID, ViewEvent::Other { kind: "closed".into(), data: "{}".into() }, &_m.invocation()).unwrap();
         assert!(matches!(main.state, ViewState::Projects { .. }));
+    }
+
+    fn seed_workspace(name: &str, entries: Vec<crate::model::WorkspaceEntry>) {
+        let mut all = crate::store::load_workspaces();
+        all.push(crate::model::Workspace { name: name.into(), created_at: 0, entries });
+        crate::store::save_workspaces(&all).unwrap();
+    }
+
+    fn git_ok(mock: &MockHost) {
+        mock.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: if joined.contains("symbolic-ref") { "origin/main\n".into() } else { String::new() },
+                stderr: String::new(),
+            })
+        });
+    }
+
+    #[test]
+    fn ws_edit_reveals_edit_dialog() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        seed_workspace("ws1", vec![]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-edit","name":"ws1"}"#.into()), &inv).unwrap();
+        assert_eq!(main.editing_workspace.as_deref(), Some("ws1"));
+        assert!(_m.revealed_views().iter().any(|v| v == EDIT_DIALOG_ID), "edit dialog revealed");
+    }
+
+    #[test]
+    fn edit_dialog_ready_prefills_saved_workspace() {
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
+        seed_workspace(
+            "ws1",
+            vec![crate::model::WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws1/a".into()),
+                branch: Some("a-ws".into()),
+                create_branch: true,
+            }],
+        );
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), editing_workspace: Some("ws1".into()) };
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(r#"{"t":"ready"}"#.into()), &inv).unwrap();
+        let msgs = _m.view_messages();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, EDIT_DIALOG_ID);
+        let v: serde_json::Value = serde_json::from_str(&msgs[0].1).unwrap();
+        assert_eq!(v["t"], "init");
+        assert_eq!(v["edit"]["name"], "ws1");
+        assert_eq!(v["edit"]["entries"][0]["path"], "/r/a");
+        assert_eq!(v["edit"]["entries"][0]["worktree"], true);
+        assert_eq!(v["edit"]["entries"][0]["branch"], "a-ws");
+        assert!(
+            v["workspaceNames"].as_array().unwrap().iter().all(|n| n != "ws1"),
+            "current name is excluded from the duplicate check so keeping it is allowed"
+        );
+    }
+
+    #[test]
+    fn dialog_update_adds_new_worktree_and_keeps_unchanged() {
+        let _m = install_workspace_host("ws");
+        git_ok(&_m);
+        seed_workspace(
+            "ws",
+            vec![crate::model::WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws/a".into()),
+                branch: Some("a-ws".into()),
+                create_branch: true,
+            }],
+        );
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/a","name":"a","worktree":true,"branch":"a-ws"},
+            {"path":"/r/b","name":"b","worktree":true,"branch":"b-ws"}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let adds: Vec<_> = _m.process_runs().into_iter().filter(|r| r.args.contains(&"add".to_string())).collect();
+        assert_eq!(adds.len(), 1, "only the new project runs worktree add");
+        assert!(adds[0].args.contains(&"/r/b".to_string()));
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2);
+        assert!(workspaces[0].entries.iter().any(|e| e.project_path == "/r/b"));
+    }
+
+    #[test]
+    fn dialog_update_removes_dropped_worktree() {
+        let _m = install_workspace_host("ws");
+        git_ok(&_m);
+        seed_workspace(
+            "ws",
+            vec![
+                crate::model::WorkspaceEntry {
+                    project_path: "/r/a".into(),
+                    worktree_dir: Some("ws/a".into()),
+                    branch: Some("a-ws".into()),
+                    create_branch: true,
+                },
+                crate::model::WorkspaceEntry {
+                    project_path: "/r/b".into(),
+                    worktree_dir: None,
+                    branch: None,
+                    create_branch: false,
+                },
+            ],
+        );
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            runs.iter().any(|r| r.args.contains(&"remove".to_string()) && r.args.contains(&"/r/a".to_string())),
+            "dropped worktree entry is removed"
+        );
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 1);
+        assert_eq!(workspaces[0].entries[0].project_path, "/r/b");
+    }
+
+    #[test]
+    fn dialog_update_rename_moves_worktrees() {
+        let root = crate::settings::workspaces_root();
+        let write_root = format!("fs.write:{root}");
+        let read_root = format!("fs.read:{root}");
+        let write_old = format!("fs.write:{root}/ws/.openidea");
+        let write_new = format!("fs.write:{root}/ws2/.openidea");
+        let _m = MockHost::install().with_capabilities(&[
+            "process:git",
+            "process:mkdir",
+            "process:rm",
+            "storage",
+            write_root.as_str(),
+            read_root.as_str(),
+            write_old.as_str(),
+            write_new.as_str(),
+        ]);
+        _m.on_process("mkdir", |_, _| Ok(ok_proc()));
+        _m.on_process("rm", |_, _| Ok(ok_proc()));
+        git_ok(&_m);
+        seed_workspace(
+            "ws",
+            vec![crate::model::WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws/a".into()),
+                branch: Some("a-ws".into()),
+                create_branch: true,
+            }],
+        );
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws2","open":false,"entries":[
+            {"path":"/r/a","name":"a","worktree":true,"branch":"a-ws"}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let moves: Vec<_> = _m.process_runs().into_iter().filter(|r| r.args.contains(&"move".to_string())).collect();
+        assert_eq!(moves.len(), 1, "rename moves the existing worktree");
+        let from = format!("{root}/ws/a");
+        let to = format!("{root}/ws2/a");
+        assert!(moves[0].args.contains(&from) && moves[0].args.contains(&to));
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].name, "ws2");
+        assert_eq!(workspaces[0].entries[0].worktree_dir.as_deref(), Some("ws2/a"));
+        let manifest = read_manifest("ws2");
+        assert_eq!(manifest["name"], "ws2");
     }
 
     #[test]
@@ -665,6 +1312,43 @@ mod tests {
     }
 
     #[test]
+    fn remove_manual_project_drops_it_from_list_and_storage() {
+        let _m = MockHost::install().with_capabilities(&["storage"]);
+        crate::manual::add_manual_project("/opt/other").unwrap();
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"remove","path":"/opt/other"}"#.into()), &inv).unwrap();
+        assert!(crate::manual::manual_projects().is_empty(), "manual record removed");
+        let ViewState::Projects { items, .. } = &main.state else { panic!() };
+        assert!(!items.iter().any(|p| p.path == "/opt/other"), "pane list no longer includes the removed path");
+    }
+
+    #[test]
+    fn remove_scanned_project_is_ignored() {
+        // A scanned folder is not removable: even if it was also added by
+        // hand, dropping the manual record would leave it in the list.
+        let _m = MockHost::install()
+            .with_capabilities(&[&format!("fs.read:{}", settings::scan_root()), "storage"]);
+        _m.add_external_file(&format!("{}/a/.keep", settings::scan_root()), "");
+        let scanned = format!("{}/a", settings::scan_root());
+        crate::manual::add_manual_project(&scanned).unwrap();
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        main.handle(
+            VIEW_ID,
+            ViewEvent::Message(format!(r#"{{"t":"remove","path":"{}"}}"#, scanned)),
+            &inv,
+        )
+        .unwrap();
+        assert!(
+            crate::manual::manual_projects().iter().any(|p| p.path == scanned),
+            "scanned path is not removed from manual storage"
+        );
+        let ViewState::Projects { items, .. } = &main.state else { panic!() };
+        assert!(items.iter().any(|p| p.path == scanned), "scanned project stays in the list");
+    }
+
+    #[test]
     fn filter_and_expand_messages_are_not_decoded() {
         // Filter typing and expand/collapse never reach the plugin: the page
         // handles them locally, so those message types no longer decode.
@@ -673,8 +1357,21 @@ mod tests {
     }
 
     #[test]
-    fn ws_open_opens_each_entry() {
+    fn show_path_toggle_persists_without_changing_pane_state() {
         let _m = MockHost::install().with_capabilities(&["storage"]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: refresh_state(), ..Default::default() };
+        assert!(!store::show_project_path());
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"show-path","on":true}"#.into()), &inv).unwrap();
+        assert!(store::show_project_path(), "path switch persists on");
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"show-path","on":false}"#.into()), &inv).unwrap();
+        assert!(!store::show_project_path(), "path switch persists off");
+        assert!(matches!(main.state, ViewState::Projects { .. }));
+    }
+
+    #[test]
+    fn ws_open_opens_workspace_folder() {
+        let _m = install_workspace_host("ws1");
         // seed a saved workspace
         let mut all = crate::store::load_workspaces();
         all.push(crate::model::Workspace {
@@ -687,11 +1384,16 @@ mod tests {
         });
         let _ = crate::store::save_workspaces(&all);
         let inv = _m.invocation();
-        let mut main = crate::Main { state: ViewState::Loading };
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-open","name":"ws1"}"#.into()), &inv).unwrap();
         let opened = _m.opened_projects();
-        assert_eq!(opened.len(), 2);
-        assert!(opened.iter().all(|(_, nw)| *nw));
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, crate::workspace_file::workspace_dir("ws1"));
+        assert!(opened[0].1);
+        let manifest = read_manifest("ws1");
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["projects"][0], "/r/a");
+        assert_eq!(manifest["projects"][1], "/r/b");
     }
 
     fn seed_ws(entries: Vec<crate::model::WorkspaceEntry>) {
@@ -719,7 +1421,7 @@ mod tests {
         let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
         seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws")]);
         let inv = _m.invocation();
-        let mut main = crate::Main { state: ViewState::Loading };
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(None); // confirm → false
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
         assert!(_m.process_runs().is_empty(), "no git ran");
@@ -731,13 +1433,13 @@ mod tests {
     fn ws_delete_confirmed_removes_worktrees_branches_and_record() {
         // Confirm → per worktree entry: worktree remove --force + branch -D,
         // then the record is gone and an info notification is posted.
-        let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
+        let _m = install_workspace_host("ws1");
         _m.on_process("git", |_, _| {
             Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
         });
         seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws"), open_entry("/r/b")]);
         let inv = _m.invocation();
-        let mut main = crate::Main { state: ViewState::Loading };
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(Some(&[])); // confirm → true
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
         let runs = _m.process_runs();
@@ -747,6 +1449,10 @@ mod tests {
         assert_eq!(removes[0].args, vec!["-C", "/r/a", "worktree", "remove", "--force", "/r/a-ws1"]);
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].args, vec!["-C", "/r/a", "branch", "-D", "a-ws"]);
+        assert!(
+            runs.iter().any(|r| r.program == "rm" && r.args == vec!["-rf", &crate::workspace_file::workspace_dir("ws1")]),
+            "workspace folder is removed after git cleanup"
+        );
         assert!(crate::store::load_workspaces().is_empty(), "record removed");
         assert_eq!(_m.notifications().len(), 1);
         assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
@@ -768,7 +1474,7 @@ mod tests {
         });
         seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws")]);
         let inv = _m.invocation();
-        let mut main = crate::Main { state: ViewState::Loading };
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(Some(&[])); // confirm → true
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
         assert_eq!(crate::store::load_workspaces().len(), 1, "record kept on failure");
@@ -781,7 +1487,7 @@ mod tests {
     fn ws_delete_missing_worktree_still_removes_record() {
         // The folder is already gone (stderr says so): treated as success —
         // branch -D still runs and the record is removed.
-        let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
+        let _m = install_workspace_host("ws1");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
             if joined.contains("worktree remove") {
@@ -796,7 +1502,7 @@ mod tests {
         });
         seed_ws(vec![wt_entry("/r/a", "a-ws1", "a-ws")]);
         let inv = _m.invocation();
-        let mut main = crate::Main { state: ViewState::Loading };
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         _m.answer_next_prompt(Some(&[])); // confirm → true
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
         let runs = _m.process_runs();
@@ -811,7 +1517,7 @@ mod tests {
         let _m = MockHost::install().with_capabilities(&["process:git", "storage"]);
         _m.answer_next_prompt(Some(&[])); // confirm → true
         let inv = _m.invocation();
-        let mut main = crate::Main { state: ViewState::Loading };
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"nope"}"#.into()), &inv).unwrap();
         assert!(_m.process_runs().is_empty());
         assert!(_m.notifications().is_empty());
@@ -827,6 +1533,7 @@ mod tests {
                 workspaces: vec![],
                 failures: vec![],
             },
+            ..Default::default()
         };
         // Not JSON, unknown type: all ignored, state untouched.
         main.handle(VIEW_ID, ViewEvent::Message("not json".into()), &inv).unwrap();

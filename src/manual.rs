@@ -44,6 +44,22 @@ pub fn add_manual_project(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Drop one manually-added project by path. Missing path is a no-op success.
+/// Does not touch the folder on disk — only the persisted list.
+pub fn remove_manual_project(path: &str) -> Result<(), Error> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut all = manual_projects();
+    let before = all.len();
+    all.retain(|p| p.path != trimmed);
+    if all.len() != before {
+        save_manual_projects(&all)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +89,24 @@ mod tests {
         let _m = openidea_plugin::mock::MockHost::install();
         add_manual_project("/x/a").unwrap();
         add_manual_project("/x/a").unwrap();
+        assert_eq!(manual_projects().len(), 1);
+    }
+
+    #[test]
+    fn remove_drops_matching_path_only() {
+        let _m = openidea_plugin::mock::MockHost::install();
+        add_manual_project("/x/a").unwrap();
+        add_manual_project("/x/b").unwrap();
+        remove_manual_project("/x/a").unwrap();
+        let got = manual_projects();
+        assert_eq!(got.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), vec!["/x/b".to_string()]);
+    }
+
+    #[test]
+    fn remove_missing_path_is_noop() {
+        let _m = openidea_plugin::mock::MockHost::install();
+        add_manual_project("/x/a").unwrap();
+        remove_manual_project("/x/missing").unwrap();
         assert_eq!(manual_projects().len(), 1);
     }
 

@@ -1,20 +1,22 @@
-id = "zhaoxin.project-manager"
-name = "Project Manager"
+id = "anthonyzhao.project-workspace"
+name = "Project Workspace"
 version = "0.1.0"
-description = "Manage projects: open them in new windows and create workspaces with git worktrees (stored under ~/code_project/.project_workspaces/<workspace>/<project>). Scans ~/code_project; other paths can be added via Add Project."
+description = "Manage projects: open them in new windows and create OpenIdea workspaces (.openidea/workspace.json) with git worktrees under ~/code_project/.project_workspaces/<workspace>/. Scans ~/code_project; other paths can be added via Add Project."
 engines.openidea = "^1.25"
 wasm = "dist/plugin.wasm"
+icon = "icon.svg"
+icon-dark = "icon_dark.svg"
 categories = ["tools"]
 activation = ["on-view:projects", "on-command:refresh"]
 
 [capabilities]
-required = ["process:git", "storage"]
-optional = ["fs.read:~/code_project"]
+required = ["process:git", "process:mkdir", "process:rm", "storage", "fs.write:~/code_project/.project_workspaces"]
+optional = ["fs.read:~/code_project", "fs.read:~/code_project/.project_workspaces"]
 
 [[contributes.views]]
 id = "projects"
 title = "Projects"
-icon = "folder"
+icon = "icons/projects.svg"
 location = "left"
 
 # Modal create-workspace picker: left column (available projects, search),
@@ -28,12 +30,23 @@ web = "web/create_workspace.html"
 width = 920
 height = 640
 
+# Same page as create: `ready` is answered with the saved workspace so the
+# form is prefilled; submit posts `update` instead of `create`.
+[[contributes.dialogs]]
+id = "edit-workspace-dialog"
+title = "Edit Workspace"
+web = "web/create_workspace.html"
+width = 920
+height = 640
+
 [[contributes.commands]]
 id = "create-workspace"
-title = "Project Manager: Create Workspace"
-category = "Project Manager"
+title = "Project Workspace: Create Workspace"
+category = "Project Workspace"
+icon = "icon.svg"
 
 [[contributes.commands]]
 id = "refresh"
-title = "Project Manager: Refresh Projects"
-category = "Project Manager"
+title = "Project Workspace: Refresh Projects"
+category = "Project Workspace"
+icon = "icon.svg"

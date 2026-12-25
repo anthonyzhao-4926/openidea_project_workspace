@@ -135,6 +135,32 @@ fn run_args(
     host::run_process("git", &args, None)
 }
 
+/// Move a linked worktree to a new absolute path (`git worktree move`).
+/// Used when a workspace is renamed so existing worktrees follow the new
+/// `<workspaces_root>/<name>/<project>` folder. Missing source is a failure
+/// so the caller can keep the old workspace name.
+pub fn move_worktree(project_path: &str, from: &str, to: &str, task: &host::Task) -> Result<(), Error> {
+    if from == to {
+        return Ok(());
+    }
+    let out = run_args(
+        project_path,
+        &["worktree".into(), "move".into(), from.into(), to.into()],
+        task,
+        false,
+    )?;
+    if out.status == Some(0) {
+        Ok(())
+    } else {
+        let raw = out.stderr.trim();
+        Err(Error::Failed(if raw.is_empty() {
+            format!("git worktree move failed (status {:?})", out.status)
+        } else {
+            raw.to_string()
+        }))
+    }
+}
+
 /// Delete one entry's on-disk artifacts: `git worktree remove --force <abs>`
 /// for a worktree entry (removes the whole worktree folder and its files plus
 /// git's worktree metadata), then `git branch -D <branch>` when the entry
@@ -148,45 +174,109 @@ fn run_args(
 ///
 /// `branch -D` runs only when worktree removal succeeded (or was a no-op):
 /// a half-deleted entry (folder gone, branch kept) is safer than the
-/// reverse.
+/// reverse. If `-D` then reports the branch is still checked out in another
+/// worktree, that worktree is the real on-disk location (for example a
+/// leftover created while `~` was left unexpanded) and is removed before
+/// retrying `-D`. The main working tree is never removed.
 pub fn delete(entry: &WorkspaceEntry, project_path: &str, task: &host::Task) -> Result<(), Error> {
     if let Some(rel) = &entry.worktree_dir {
         let abs = worktree_dir_abs(rel, project_path);
-        let out = run_args(
-            project_path,
-            &["worktree".into(), "remove".into(), "--force".into(), abs],
-            task,
-            false,
-        )?;
-        if out.status != Some(0) {
-            let stderr = out.stderr.trim().to_lowercase();
-            let not_a_worktree = stderr.contains("not a working tree")
-                || stderr.contains("is not a working tree")
-                || stderr.contains("does not exist");
-            if !not_a_worktree {
-                let raw = out.stderr.trim();
-                return Err(Error::Failed(if raw.is_empty() {
-                    format!("git worktree remove failed (status {:?})", out.status)
-                } else {
-                    raw.to_string()
-                }));
-            }
-        }
+        remove_worktree(project_path, &abs, task)?;
         if entry.create_branch {
             if let Some(b) = &entry.branch {
-                let out = run_args(project_path, &["branch".into(), "-D".into(), b.clone()], task, false)?;
-                if out.status != Some(0) {
-                    let raw = out.stderr.trim();
-                    return Err(Error::Failed(if raw.is_empty() {
-                        format!("git branch -D {} failed (status {:?})", b, out.status)
-                    } else {
-                        raw.to_string()
-                    }));
-                }
+                delete_created_branch(project_path, b, task)?;
             }
         }
     }
     Ok(())
+}
+
+/// `git worktree remove --force <path>`. Missing / not-a-worktree is success.
+fn remove_worktree(project_path: &str, abs: &str, task: &host::Task) -> Result<(), Error> {
+    let out = run_args(
+        project_path,
+        &["worktree".into(), "remove".into(), "--force".into(), abs.into()],
+        task,
+        false,
+    )?;
+    if out.status == Some(0) {
+        return Ok(());
+    }
+    let stderr = out.stderr.trim().to_lowercase();
+    let not_a_worktree = stderr.contains("not a working tree")
+        || stderr.contains("is not a working tree")
+        || stderr.contains("does not exist");
+    if not_a_worktree {
+        return Ok(());
+    }
+    let raw = out.stderr.trim();
+    Err(Error::Failed(if raw.is_empty() {
+        format!("git worktree remove failed (status {:?})", out.status)
+    } else {
+        raw.to_string()
+    }))
+}
+
+/// `git branch -D <branch>`. When git refuses because a linked worktree still
+/// holds the branch, remove that worktree and retry once.
+fn delete_created_branch(project_path: &str, branch: &str, task: &host::Task) -> Result<(), Error> {
+    let out = run_args(project_path, &["branch".into(), "-D".into(), branch.into()], task, false)?;
+    if out.status == Some(0) {
+        return Ok(());
+    }
+    let raw = out.stderr.trim();
+    if raw.to_lowercase().contains("used by worktree") {
+        if let Some(actual) = linked_worktree_for_branch(project_path, branch, task)? {
+            remove_worktree(project_path, &actual, task)?;
+            let retry = run_args(project_path, &["branch".into(), "-D".into(), branch.into()], task, false)?;
+            if retry.status == Some(0) {
+                return Ok(());
+            }
+            let retry_raw = retry.stderr.trim();
+            return Err(Error::Failed(if retry_raw.is_empty() {
+                format!("git branch -D {branch} failed (status {:?})", retry.status)
+            } else {
+                retry_raw.to_string()
+            }));
+        }
+    }
+    Err(Error::Failed(if raw.is_empty() {
+        format!("git branch -D {branch} failed (status {:?})", out.status)
+    } else {
+        raw.to_string()
+    }))
+}
+
+/// Path of the linked worktree that currently has `branch` checked out.
+/// The first `git worktree list --porcelain` record is the main tree and is
+/// ignored so a delete never removes the original project.
+fn linked_worktree_for_branch(project_path: &str, branch: &str, task: &host::Task) -> Result<Option<String>, Error> {
+    let out = run_args(project_path, &["worktree".into(), "list".into(), "--porcelain".into()], task, true)?;
+    if out.status != Some(0) {
+        return Ok(None);
+    }
+    Ok(parse_linked_worktree_for_branch(&out.stdout, branch))
+}
+
+fn parse_linked_worktree_for_branch(stdout: &str, branch: &str) -> Option<String> {
+    let want = format!("refs/heads/{branch}");
+    let mut blocks = stdout.split("\n\n");
+    let _main = blocks.next();
+    for block in blocks {
+        let mut path = None;
+        let mut held = None;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(p.to_string());
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                held = Some(b);
+            }
+        }
+        if held == Some(want.as_str()) {
+            return path;
+        }
+    }
+    None
 }
 
 /// Run an action via `git` with `git -C <project_path>`, so the command
@@ -517,5 +607,75 @@ mod tests {
         let err = delete(&e, "/p/a", &task).unwrap_err();
         assert!(matches!(err, Error::Failed(m) if m.contains("permission denied")));
         assert!(!_m.process_runs().iter().any(|r| r.args.contains(&"branch".to_string())));
+    }
+
+    #[test]
+    fn parse_linked_worktree_skips_main_and_finds_branch() {
+        let stdout = "\
+worktree /p/a
+HEAD abc
+branch refs/heads/main
+
+worktree /p/a/~/code_project/.project_workspaces/ws/a
+HEAD def
+branch refs/heads/feat/x
+";
+        assert_eq!(
+            parse_linked_worktree_for_branch(stdout, "feat/x").as_deref(),
+            Some("/p/a/~/code_project/.project_workspaces/ws/a")
+        );
+        assert_eq!(parse_linked_worktree_for_branch(stdout, "main"), None, "main tree is never a delete target");
+    }
+
+    #[test]
+    fn delete_removes_misplaced_worktree_holding_the_branch() {
+        // Resolved path is gone, but the branch is still checked out in a
+        // leftover worktree (e.g. created while `~` was unexpanded). Delete
+        // finds that worktree, removes it, then drops the branch.
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        let leftover = "/p/a/~/code_project/.project_workspaces/ws1/a";
+        let branch_d_calls = std::sync::atomic::AtomicU32::new(0);
+        _m.on_process("git", move |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("worktree remove") && joined.contains("/p/a-ws1") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(128),
+                    stdout: String::new(),
+                    stderr: "fatal: '/p/a-ws1' is not a working tree".into(),
+                })
+            } else if joined.contains("branch -D") {
+                // First -D fails while the leftover worktree still holds the branch.
+                let n = branch_d_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok(openidea_plugin::ProcessOutput {
+                        status: Some(1),
+                        stdout: String::new(),
+                        stderr: format!("error: cannot delete branch 'feat/x' used by worktree at '{leftover}'"),
+                    })
+                } else {
+                    Ok(ok_git(&joined))
+                }
+            } else if joined.contains("worktree list") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: format!(
+                        "worktree /p/a\nHEAD abc\nbranch refs/heads/main\n\nworktree {leftover}\nHEAD def\nbranch refs/heads/feat/x\n"
+                    ),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("a-ws1"), Some("feat/x"), true);
+        delete(&e, "/p/a", &task).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            runs.iter().any(|r| r.args.contains(&leftover.to_string())),
+            "the leftover worktree path is removed"
+        );
+        let branch_d: Vec<_> = runs.iter().filter(|r| r.args.contains(&"-D".to_string())).collect();
+        assert_eq!(branch_d.len(), 2, "branch -D retried after the leftover worktree was removed");
     }
 }
