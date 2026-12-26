@@ -8,6 +8,7 @@
 
 use crate::model::{Workspace, WorkspaceEntry};
 use crate::workspace_file;
+use crate::workspace_file::BranchMetadata;
 use openidea_plugin::{FileKind, host};
 use std::collections::HashSet;
 
@@ -64,7 +65,8 @@ pub fn recover_workspaces(existing: &[Workspace]) -> Vec<Workspace> {
         if known_names.contains(&name_key) {
             continue;
         }
-        let entries = recover_entries(&folder, &manifest.projects);
+        let metadata = workspace_file::read_branch_metadata(&folder).ok().flatten();
+        let entries = recover_entries(&folder, &manifest.projects, metadata.as_ref());
         known_folders.insert(folder_id);
         known_names.insert(name_key);
         recovered.push(Workspace {
@@ -77,7 +79,19 @@ pub fn recover_workspaces(existing: &[Workspace]) -> Vec<Workspace> {
     recovered
 }
 
-fn recover_entries(folder: &str, projects: &[String]) -> Vec<WorkspaceEntry> {
+fn recover_entries(
+    folder: &str,
+    projects: &[String],
+    metadata: Option<&BranchMetadata>,
+) -> Vec<WorkspaceEntry> {
+    let mut recorded: std::collections::HashMap<String, WorkspaceEntry> = std::collections::HashMap::new();
+    if let Some(meta) = metadata {
+        for entry in &meta.entries {
+            if metadata_entry_valid(folder, entry) {
+                recorded.insert(workspace_file::entry_root(entry), entry.clone());
+            }
+        }
+    }
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for raw in projects {
@@ -85,13 +99,16 @@ fn recover_entries(folder: &str, projects: &[String]) -> Vec<WorkspaceEntry> {
         if path.is_empty() {
             continue;
         }
-        let entry = match owned_worktree_project(folder, path) {
-            Some(project) => recover_worktree_entry(folder, &project, path),
-            None => WorkspaceEntry {
-                project_path: path.to_string(),
-                worktree_dir: None,
-                branch: None,
-                create_branch: false,
+        let entry = match recorded.get(path) {
+            Some(stored) => recover_recorded_entry(folder, path, stored),
+            None => match owned_worktree_project(folder, path) {
+                Some(project) => recover_worktree_entry(folder, &project, path),
+                None => WorkspaceEntry {
+                    project_path: path.to_string(),
+                    worktree_dir: None,
+                    branch: None,
+                    create_branch: false,
+                },
             },
         };
         if seen.insert(entry.project_path.clone()) {
@@ -99,6 +116,77 @@ fn recover_entries(folder: &str, projects: &[String]) -> Vec<WorkspaceEntry> {
         }
     }
     entries
+}
+
+/// Validate a `.project_workspace/branch.json` entry against this workspace
+/// folder before trusting it during recovery. Worktree paths must name a
+/// worktree directly owned by this workspace, and branch creation records
+/// must be internally consistent.
+fn metadata_entry_valid(folder: &str, entry: &WorkspaceEntry) -> bool {
+    let project_path = entry.project_path.trim().trim_end_matches('/');
+    if project_path.is_empty() {
+        return false;
+    }
+    match entry.worktree_dir.as_deref() {
+        None => entry.branch.is_none() && !entry.create_branch,
+        Some(rel) => {
+            let Some(project) = rel.strip_prefix(&format!("{folder}/")) else {
+                return false;
+            };
+            if project.is_empty() || project.contains('/') || project.contains('\\') {
+                return false;
+            }
+            if workspace_file::safe_segment(project, "project folder").ok().as_deref() != Some(project) {
+                return false;
+            }
+            if workspace_file::project_folder(project_path).ok().as_deref() != Some(project) {
+                return false;
+            }
+            if entry.create_branch
+                && entry.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()).is_none()
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Restore an entry from reliable metadata. If git can verify the current
+/// branch, use the live source repo/branch and allow automatic branch deletion
+/// only when the stored creation record still matches both; otherwise keep
+/// the branch (`create_branch: false`).
+fn recover_recorded_entry(_folder: &str, path: &str, stored: &WorkspaceEntry) -> WorkspaceEntry {
+    let Some(rel) = stored.worktree_dir.as_deref() else {
+        return WorkspaceEntry {
+            project_path: path.to_string(),
+            worktree_dir: None,
+            branch: None,
+            create_branch: false,
+        };
+    };
+    let stored_project = stored.project_path.trim().trim_end_matches('/').to_string();
+    let mut entry = WorkspaceEntry {
+        project_path: stored_project.clone(),
+        worktree_dir: Some(rel.to_string()),
+        branch: stored.branch.clone(),
+        create_branch: stored.create_branch,
+    };
+    match crate::git::recover_worktree_origin(path) {
+        Some((git_project, git_branch)) => {
+            let same_repo = git_project.trim_end_matches('/') == stored_project;
+            let same_branch = git_branch.is_some() && git_branch == stored.branch;
+            entry.project_path = git_project;
+            entry.branch = git_branch;
+            entry.create_branch = stored.create_branch && same_repo && same_branch;
+        }
+        None => {
+            // Current branch/repository cannot be verified: restore the
+            // metadata for display, but never auto-delete the branch.
+            entry.create_branch = false;
+        }
+    }
+    entry
 }
 
 /// The project folder name when `path` is a direct worktree child of this
@@ -116,14 +204,16 @@ fn owned_worktree_project(folder: &str, path: &str) -> Option<String> {
 /// Rebuild a worktree entry. The manifest only records the worktree folder,
 /// so git supplies the source repository path and current branch. If git
 /// cannot answer (worktree missing, git unavailable), keep the path openable
-/// as a plain project rather than dropping the entry.
+/// as a plain project rather than dropping the entry. Without reliable
+/// metadata we cannot prove the plugin created the branch, so preserve it
+/// (`create_branch: false`).
 fn recover_worktree_entry(folder: &str, project: &str, worktree_abs: &str) -> WorkspaceEntry {
     let rel = format!("{folder}/{project}");
     match crate::git::recover_worktree_origin(worktree_abs) {
         Some((project_path, branch)) => WorkspaceEntry {
             project_path,
             worktree_dir: Some(rel),
-            create_branch: branch.is_some(),
+            create_branch: false,
             branch,
         },
         None => WorkspaceEntry {
@@ -229,8 +319,127 @@ mod tests {
                 project_path: "/r/a".into(),
                 worktree_dir: Some("ws-folder/a".into()),
                 branch: Some("feat/x".into()),
-                create_branch: true,
+                create_branch: false,
             }]
+        );
+    }
+
+    fn branch_metadata_json(entries: &[WorkspaceEntry]) -> String {
+        serde_json::to_string(&workspace_file::BranchMetadata {
+            version: 1,
+            entries: entries.to_vec(),
+        })
+        .unwrap()
+    }
+
+    fn add_branch_metadata(mock: &MockHost, folder: &str, entries: &[WorkspaceEntry]) {
+        let path = format!(
+            "{}/{}/{}",
+            crate::settings::workspaces_root(),
+            folder,
+            workspace_file::BRANCH_METADATA
+        );
+        mock.add_external_file(&path, &branch_metadata_json(entries));
+    }
+
+    #[test]
+    fn recovers_recorded_branch_ownership_when_current_branch_matches() {
+        let root = crate::settings::workspaces_root();
+        let wt = format!("{root}/ws-folder/a");
+        let _m = install_with_manifests(&[("ws-folder", "ws", &[wt.clone()])]);
+        add_branch_metadata(
+            &_m,
+            "ws-folder",
+            &[WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws-folder/a".into()),
+                branch: Some("feat/x".into()),
+                create_branch: true,
+            }],
+        );
+        let list = format!(
+            "worktree /r/a\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\n\
+             worktree {wt}\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/feat/x\n\n"
+        );
+        _m.on_process("git", move |_, _| Ok(ok_git(&list)));
+        let got = recover_workspaces(&[]);
+        assert_eq!(
+            got[0].entries,
+            vec![WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws-folder/a".into()),
+                branch: Some("feat/x".into()),
+                create_branch: true,
+            }],
+            "matching branch metadata preserves the reliable creation record"
+        );
+    }
+
+    #[test]
+    fn recovers_recorded_entry_without_branch_delete_when_branch_differs() {
+        let root = crate::settings::workspaces_root();
+        let wt = format!("{root}/ws-folder/a");
+        let _m = install_with_manifests(&[("ws-folder", "ws", &[wt.clone()])]);
+        add_branch_metadata(
+            &_m,
+            "ws-folder",
+            &[WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws-folder/a".into()),
+                branch: Some("feat/x".into()),
+                create_branch: true,
+            }],
+        );
+        let list = format!(
+            "worktree /r/a\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\n\
+             worktree {wt}\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/other\n\n"
+        );
+        _m.on_process("git", move |_, _| Ok(ok_git(&list)));
+        let got = recover_workspaces(&[]);
+        assert_eq!(
+            got[0].entries,
+            vec![WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws-folder/a".into()),
+                branch: Some("other".into()),
+                create_branch: false,
+            }],
+            "a different current branch must never be auto-deleted"
+        );
+    }
+
+    #[test]
+    fn recovers_recorded_entry_with_branch_preserved_when_git_unavailable() {
+        let root = crate::settings::workspaces_root();
+        let wt = format!("{root}/ws-folder/a");
+        let _m = install_with_manifests(&[("ws-folder", "ws", &[wt])]);
+        add_branch_metadata(
+            &_m,
+            "ws-folder",
+            &[WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws-folder/a".into()),
+                branch: Some("feat/x".into()),
+                create_branch: true,
+            }],
+        );
+        _m.on_process("git", |_, _| {
+            Ok(ProcessOutput {
+                status: Some(128),
+                stdout: String::new(),
+                stderr: "fatal: not a git repository".into(),
+            })
+        });
+        let got = recover_workspaces(&[]);
+        assert_eq!(
+            got[0].entries,
+            vec![WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws-folder/a".into()),
+                branch: Some("feat/x".into()),
+                create_branch: false,
+            }],
+            "unverifiable git state restores metadata but preserves the branch"
         );
     }
 

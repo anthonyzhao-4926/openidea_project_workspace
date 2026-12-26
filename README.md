@@ -39,7 +39,7 @@ Projects 面板位于 OpenIDEA 左侧，打开后自动扫描 `~/code_project` �
 
 工作区是一组项目及其配置的命名集合，保存在插件存储中，并在磁盘上生成 OpenIDEA 工作区目录。
 
-- **恢复历史工作区**：加载时会扫描 `~/code_project/.project_workspaces` 下已有的工作区清单并合并进存储，因此无论卸载重装还是直接覆盖更新导致插件存储丢失，历史工作区都会重新列出并持久化；已保存的记录不会重复，已删除（清单已移除）的工作区不会复活。若 worktree 的来源仓库或分支暂时无法通过 `git` 读取，仍会保留该路径作为普通项目列出。
+- **恢复历史工作区**：加载时会扫描 `~/code_project/.project_workspaces` 下已有的工作区清单并合并进存储，因此无论卸载重装还是直接覆盖更新导致插件存储丢失，历史工作区都会重新列出并持久化；已保存的记录不会重复，已删除（清单已移除）的工作区不会复活。工作区文件夹内的 `.project_workspace/branch.json` 保存 worktree 的来源仓库、分支和创建记录，恢复时据此完整还原；只有记录与当前仓库/分支一致时才允许自动删除插件创建的分支，记录缺失、无法核对或 git 读取失败时默认保留分支；若 worktree 无法通过 git 读取则保留该路径作为普通项目列出。
 - **创建**：点击 **Workspaces** 标题右侧按钮打开弹窗，勾选多个项目，选择 worktree 或直接打开模式并设置分支名，命名后点击 **仅保存** 或 **保存并打开**。
 - **编辑**：点击工作区行的编辑按钮可修改名称与项目；存量项目的分支名会带出上一次的值并保持锁定、不可修改，已填写分支名的项目也不可切换 worktree/直接打开模式，批量分支输入框同样不可编辑；新增项目默认沿用上一次的新分支名且支持单独修改；增删项目会自动创建或清理对应的 worktree 与分支。
 - **打开**：点击工作区行，插件写入 `.openidea/workspace.json` 并在新窗口中一次性加载工作区中的所有项目。
@@ -59,9 +59,9 @@ Projects 面板位于 OpenIDEA 左侧，打开后自动扫描 `~/code_project` �
 
 - `process:git`：调用本机 `git` 命令读取分支与远端信息、创建和移除 worktree / 分支，以及检查工作区中的仓库状态。不会修改或上传仓库远端内容。
 - `process:mkdir`：创建 `~/code_project/.project_workspaces/<工作区名>/.openidea` 等工作区目录（插件文件 API 只能写文件，不能创建目录）。
-- `process:rm`：在删除工作区或从工作区移除项目时，删除插件创建在 `~/code_project/.project_workspaces/<工作区目录 ID>/<项目>` 下的 worktree，并写入/删除工作区清单文件；不会递归删除工作区目录，只在目录为空时移除，目录实际归属不唯一（例如大小写或 Unicode 规范形式不同但指向同一目录）或无法确认独占时保留清单、目录及 worktree。删除前会请求用户确认，并校验路径确实属于该工作区；有未提交改动、未跟踪文件或被 Git 忽略的本地文件的 worktree 默认保留并报告受影响路径，只有用户在列出这些路径后的单独确认框中明确确认才会强制移除；不会删除用户另行创建的 linked worktree，如果分支被其他 worktree 占用会保留并报告原因。
+- `process:rm`：在删除工作区或从工作区移除项目时，删除插件创建在 `~/code_project/.project_workspaces/<工作区目录 ID>/<项目>` 下的 worktree，并写入/删除工作区清单及 `.project_workspace/branch.json` 元数据；不会递归删除工作区目录，只在目录为空时移除，目录实际归属不唯一（例如大小写或 Unicode 规范形式不同但指向同一目录）或无法确认独占时保留清单、目录及 worktree。删除前会请求用户确认，并校验路径确实属于该工作区；有未提交改动、未跟踪文件或被 Git 忽略的本地文件的 worktree 默认保留并报告受影响路径，只有用户在列出这些路径后的单独确认框中明确确认才会强制移除；包含已初始化子模块的 worktree 暂不支持自动清理，会被保留并提示手动处理；不会删除用户另行创建的 linked worktree，如果分支被其他 worktree 占用会保留并报告原因。
 - `storage`：保存手动添加的项目、工作区配置以及“添加项目提示”的关闭状态。
-- `fs.write:~/code_project/.project_workspaces`：写入工作区内的 `.openidea/workspace.json`，用于在 OpenIDEA 中打开整个工作区。
+- `fs.write:~/code_project/.project_workspaces`：写入工作区内的 `.openidea/workspace.json`（用于在 OpenIDEA 中打开整个工作区）和 `.project_workspace/branch.json`（用于恢复 worktree 的来源仓库、分支与创建记录）。
 - `fs.read:~/code_project`（可选）：扫描 `~/code_project` 下的一层项目目录。
 - `fs.read:~/code_project/.project_workspaces`（可选）：扫描 `~/code_project/.project_workspaces` 下的历史工作区清单并读取工作区目录信息，用于重装或覆盖更新后恢复工作区列表。
 

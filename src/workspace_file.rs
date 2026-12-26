@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Manifest path relative to a workspace folder, as OpenIdea itself writes it.
 pub const MANIFEST: &str = ".openidea/workspace.json";
+/// Plugin-owned metadata with reliable worktree/branch creation records.
+pub const BRANCH_METADATA_DIR: &str = ".project_workspace";
+pub const BRANCH_METADATA: &str = ".project_workspace/branch.json";
 
 /// On-disk OpenIdea workspace document (`version` is always 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +31,16 @@ pub struct Manifest {
     pub version: u32,
     pub name: String,
     pub projects: Vec<String>,
+}
+
+/// Plugin-owned workspace metadata stored next to the OpenIdea manifest. It
+/// records the complete entries (source project, worktree dir, branch and
+/// whether the plugin created the branch) so a workspace recovered from disk
+/// can restore branch ownership safely instead of guessing from Git state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchMetadata {
+    pub version: u32,
+    pub entries: Vec<WorkspaceEntry>,
 }
 
 /// Validate one path component used as a directory name under a trusted root.
@@ -223,7 +236,43 @@ pub fn write_manifest(folder: &str, display_name: &str, entries: &[WorkspaceEntr
         projects: entries.iter().map(entry_root).collect(),
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| Error::Failed(e.to_string()))?;
-    host::fs::write_file(&manifest_path_for_folder(&folder)?, &format!("{json}\n"))
+    host::fs::write_file(&manifest_path_for_folder(&folder)?, &format!("{json}\n"))?;
+    write_branch_metadata(&folder, entries)
+}
+
+/// Write `.project_workspace/branch.json` inside a workspace folder. The
+/// record is what lets recovery restore branch ownership; when it is absent
+/// recovery preserves branches instead of deleting them.
+pub fn write_branch_metadata(folder: &str, entries: &[WorkspaceEntry]) -> Result<(), Error> {
+    let folder = safe_segment(folder, "workspace folder")?;
+    let dir = workspace_dir_for_folder(&folder)?;
+    mkdir_p(&format!("{dir}/{BRANCH_METADATA_DIR}"))?;
+    let doc = BranchMetadata {
+        version: 1,
+        entries: entries.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&doc).map_err(|e| Error::Failed(e.to_string()))?;
+    host::fs::write_file(&format!("{dir}/{BRANCH_METADATA}"), &format!("{json}\n"))
+}
+
+/// Read `.project_workspace/branch.json` for a workspace folder. Missing or
+/// unreadable/invalid metadata yields `None` so recovery can fall back to
+/// preserving branches; an unsupported version also yields `None`.
+pub fn read_branch_metadata(folder: &str) -> Result<Option<BranchMetadata>, Error> {
+    let folder = safe_segment(folder, "workspace folder")?;
+    let dir = workspace_dir_for_folder(&folder)?;
+    let path = format!("{dir}/{BRANCH_METADATA}");
+    let Ok(text) = host::fs::read_file(&path) else {
+        return Ok(None);
+    };
+    let doc: BranchMetadata = match serde_json::from_str(&text) {
+        Ok(doc) => doc,
+        Err(_) => return Ok(None),
+    };
+    if doc.version != 1 {
+        return Ok(None);
+    }
+    Ok(Some(doc))
 }
 
 /// Remove only the plugin-owned manifest and then the `.openidea` and
@@ -249,9 +298,20 @@ pub fn remove_workspace_files(folder: &str) -> Result<(), Error> {
             stderr.to_string()
         }));
     }
+    let metadata = format!("{dir}/{BRANCH_METADATA}");
+    let out = host::run_process("rm", &["-f".into(), metadata], None)?;
+    if out.status != Some(0) {
+        let stderr = out.stderr.trim();
+        return Err(Error::Failed(if stderr.is_empty() {
+            format!("rm -f {BRANCH_METADATA} failed (status {:?})", out.status)
+        } else {
+            stderr.to_string()
+        }));
+    }
     // `rm -d` only removes an empty directory. Non-empty directories (for
     // example a directory shared by another record or one holding unrelated
     // files) are intentionally left in place.
+    let _ = host::run_process("rm", &["-d".into(), format!("{dir}/{BRANCH_METADATA_DIR}")], None)?;
     let _ = host::run_process("rm", &["-d".into(), format!("{dir}/.openidea")], None)?;
     let _ = host::run_process("rm", &["-d".into(), dir], None)?;
     Ok(())
@@ -306,6 +366,8 @@ mod tests {
         let write_root = format!("fs.write:{root}");
         let read_root = format!("fs.read:{root}");
         let write_meta = format!("fs.write:{root}/{ws_name}/.openidea");
+        let write_branch = format!("fs.write:{root}/{ws_name}/.project_workspace");
+        let read_branch = format!("fs.read:{root}/{ws_name}/.project_workspace");
         let mock = MockHost::install().with_capabilities(&[
             "process:mkdir",
             "process:rm",
@@ -313,6 +375,8 @@ mod tests {
             write_root.as_str(),
             read_root.as_str(),
             write_meta.as_str(),
+            write_branch.as_str(),
+            read_branch.as_str(),
         ]);
         mock.on_process("mkdir", |_, _| Ok(ok_out()));
         mock.on_process("rm", |_, _| Ok(ok_out()));
@@ -366,6 +430,14 @@ mod tests {
             mkdirs.iter().any(|r| r.program == "mkdir" && r.args.iter().any(|a| a.ends_with("/ws-folder/.openidea")))
         );
         assert!(manifest_path_for_folder("ws-folder").unwrap().contains("/ws-folder/"));
+        assert!(
+            mkdirs
+                .iter()
+                .any(|r| r.program == "mkdir" && r.args.iter().any(|a| a.ends_with("/ws-folder/.project_workspace")))
+        );
+        let metadata = read_branch_metadata("ws-folder").unwrap().unwrap();
+        assert_eq!(metadata.version, 1);
+        assert_eq!(metadata.entries, vec![wt("/r/a", "ws/a"), open_entry("/r/b")]);
     }
 
     #[test]
@@ -387,6 +459,8 @@ mod tests {
             rms,
             vec![
                 vec!["-f".to_string(), format!("{dir}/{MANIFEST}")],
+                vec!["-f".to_string(), format!("{dir}/{BRANCH_METADATA}")],
+                vec!["-d".to_string(), format!("{dir}/{BRANCH_METADATA_DIR}")],
                 vec!["-d".to_string(), format!("{dir}/.openidea")],
                 vec!["-d".to_string(), dir],
             ],
