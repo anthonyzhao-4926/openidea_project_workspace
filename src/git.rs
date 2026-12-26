@@ -254,6 +254,124 @@ impl DirtyWorktree {
     }
 }
 
+/// Maximum number of unique commits listed for one branch in confirmations
+/// and error messages. `truncated` records that more commits exist.
+const MAX_UNIQUE_BRANCH_COMMITS: usize = 10;
+
+/// A plugin-created branch with commits that are not reachable from any other
+/// retained ref (branch, remote-tracking branch, tag or stash). Deleting the
+/// branch would leave those commits unreachable, so callers must list them and
+/// get explicit confirmation before removing the branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchWithUniqueCommits {
+    pub branch: String,
+    pub commits: Vec<String>,
+    pub truncated: bool,
+}
+
+impl BranchWithUniqueCommits {
+    /// Commit lines (short hash + subject), ending with a truncation marker
+    /// when more commits exist than were returned.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = self.commits.clone();
+        if self.truncated {
+            lines.push("… (more commits)".to_string());
+        }
+        lines
+    }
+
+    pub fn summary(&self) -> String {
+        self.lines().join("; ")
+    }
+}
+
+/// Check whether deleting `branch` would make commits unreachable. Runs
+/// `git rev-list --oneline` for the branch excluding itself and every branch
+/// in `branches_being_deleted` (plus all other refs via `--all`), so commits
+/// still reachable from a retained branch, remote-tracking ref, tag or stash
+/// do not count. Returns `Ok(None)` when the branch is already missing or has
+/// no unique commits, `Ok(Some(..))` when deleting it would hide commits, and
+/// `Err` when Git cannot be queried — callers must keep the branch/worktree
+/// in place on error.
+pub fn inspect_branch_unique_commits(
+    project_path: &str,
+    branch: &str,
+    branches_being_deleted: &[String],
+    task: &host::Task,
+) -> Result<Option<BranchWithUniqueCommits>, Error> {
+    let refname = format!("refs/heads/{branch}");
+    let exists = run_args(
+        project_path,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            refname.clone(),
+        ],
+        task,
+        true,
+    )?;
+    match exists.status {
+        Some(0) => {}
+        Some(1) => return Ok(None),
+        other => {
+            let stderr = exists.stderr.trim();
+            return Err(Error::Failed(format!(
+                "cannot inspect branch '{branch}' before removal; left its worktree and branch in place: {}",
+                if stderr.is_empty() {
+                    format!("git rev-parse failed (status {other:?})")
+                } else {
+                    stderr.to_string()
+                }
+            )));
+        }
+    }
+    let mut args: Vec<String> = vec![
+        "rev-list".into(),
+        "--oneline".into(),
+        format!("--max-count={}", MAX_UNIQUE_BRANCH_COMMITS + 1),
+        refname,
+        "--not".into(),
+    ];
+    let mut excluded: Vec<String> = branches_being_deleted
+        .iter()
+        .filter(|b| b.as_str() != branch)
+        .cloned()
+        .collect();
+    excluded.push(branch.to_string());
+    excluded.sort();
+    excluded.dedup();
+    for b in excluded {
+        args.push(format!("--exclude=refs/heads/{b}"));
+    }
+    args.push("--all".into());
+    let out = run_args(project_path, &args, task, true)?;
+    if out.status != Some(0) {
+        let stderr = out.stderr.trim();
+        return Err(Error::Failed(format!(
+            "cannot inspect commits of branch '{branch}' before removal; left its worktree and branch in place: {}",
+            if stderr.is_empty() {
+                format!("git rev-list failed (status {:?})", out.status)
+            } else {
+                stderr.to_string()
+            }
+        )));
+    }
+    let lines: Vec<String> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let truncated = lines.len() > MAX_UNIQUE_BRANCH_COMMITS;
+    let commits = lines.into_iter().take(MAX_UNIQUE_BRANCH_COMMITS).collect();
+    Ok(Some(BranchWithUniqueCommits { branch: branch.to_string(), commits, truncated }))
+}
+
 /// Inspect one entry's worktree for uncommitted changes, untracked files, or
 /// Git-ignored local files. Returns `None` for an open-mode entry, a clean
 /// worktree, or a missing worktree directory; `Err` when ownership or status
@@ -274,11 +392,12 @@ pub fn inspect_dirty(
 
 /// Delete one entry's on-disk artifacts: first verify the worktree has no
 /// uncommitted changes, untracked files, or ignored local files (unless the
-/// user explicitly confirmed `force`), then `git worktree remove --force
-/// <abs>` for a worktree entry (removes the worktree folder plus git's
-/// worktree metadata), then `git branch -D <branch>` when the entry created
-/// its branch (create_branch). An open-mode entry has no artifacts and
-/// returns `Ok(())` without running git.
+/// user explicitly confirmed `force`), and that a created branch has no
+/// commits that would become unreachable when deleted (unless confirmed
+/// `force`), then `git worktree remove --force <abs>` for a worktree entry
+/// (removes the worktree folder plus git's worktree metadata), then `git
+/// branch -D <branch>` when the entry created its branch (create_branch). An
+/// open-mode entry has no artifacts and returns `Ok(())` without running git.
 ///
 /// The recorded worktree must be the exact path owned by
 /// `workspace_folder` for `project_path`; any other recorded path is refused
@@ -327,6 +446,18 @@ pub fn delete_with_force(
                     "worktree '{abs}' has uncommitted changes, untracked files, or ignored local files ({}); left it in place. Commit, stash, remove or relocate those files first.",
                     dirty.summary(5)
                 )));
+            }
+            if entry.create_branch {
+                if let Some(b) = &entry.branch {
+                    if let Some(unique) =
+                        inspect_branch_unique_commits(project_path, b, &[b.clone()], task)?
+                    {
+                        return Err(Error::Failed(format!(
+                            "branch '{b}' has commits not reachable from any other branch or tag ({}); left its worktree and branch in place. Push, merge or remove the branch manually first.",
+                            unique.summary()
+                        )));
+                    }
+                }
             }
         }
         remove_worktree(project_path, &abs, task)?;
@@ -801,14 +932,32 @@ mod tests {
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
         let owned = owned_ws_a();
-        assert_eq!(runs.len(), 4);
+        assert_eq!(runs.len(), 6);
         assert_eq!(runs[0].args, vec!["-C", &owned, "submodule", "status", "--recursive"]);
         assert_eq!(
             runs[1].args,
             vec!["-C", &owned, "status", "--porcelain", "--untracked-files=normal", "--ignored=traditional"]
         );
-        assert_eq!(runs[2].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
-        assert_eq!(runs[3].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
+        assert_eq!(
+            runs[2].args,
+            vec!["-C", "/p/a", "rev-parse", "--verify", "--quiet", "refs/heads/feat/x"]
+        );
+        assert_eq!(
+            runs[3].args,
+            vec![
+                "-C",
+                "/p/a",
+                "rev-list",
+                "--oneline",
+                "--max-count=11",
+                "refs/heads/feat/x",
+                "--not",
+                "--exclude=refs/heads/feat/x",
+                "--all"
+            ]
+        );
+        assert_eq!(runs[4].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
+        assert_eq!(runs[5].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
     }
 
     #[test]
@@ -860,8 +1009,162 @@ mod tests {
         let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 4, "submodule guard, status check, tolerated removal, then branch -D");
+        assert_eq!(
+            runs.len(),
+            6,
+            "submodule guard, status check, branch safety check, tolerated removal, then branch -D"
+        );
         assert!(runs.iter().any(|r| r.args.contains(&"branch".to_string())));
+    }
+
+    #[test]
+    fn inspect_branch_unique_commits_lists_commits_and_excludes_deleted_branches() {
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("rev-parse") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "0123456789abcdef\n".into(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("rev-list") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 first commit\ndef5678 second commit\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let unique = inspect_branch_unique_commits(
+            "/p/a",
+            "feat/x",
+            &["feat/y".to_string(), "feat/x".to_string()],
+            &task,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unique.branch, "feat/x");
+        assert_eq!(unique.commits, vec!["abc1234 first commit", "def5678 second commit"]);
+        assert!(!unique.truncated);
+        let runs = _m.process_runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[1].args,
+            vec![
+                "-C",
+                "/p/a",
+                "rev-list",
+                "--oneline",
+                "--max-count=11",
+                "refs/heads/feat/x",
+                "--not",
+                "--exclude=refs/heads/feat/x",
+                "--exclude=refs/heads/feat/y",
+                "--all"
+            ],
+            "all branches deleted in the same operation are excluded from retained refs"
+        );
+    }
+
+    #[test]
+    fn inspect_branch_unique_commits_truncates_long_lists() {
+        let stdout: String = (1..=11).map(|i| format!("c{i:06} subject {i}\n")).collect();
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", move |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("rev-list") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: stdout.clone(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let unique = inspect_branch_unique_commits("/p/a", "feat/x", &[], &task).unwrap().unwrap();
+        assert_eq!(unique.commits.len(), 10);
+        assert!(unique.truncated);
+        assert_eq!(unique.lines().last().map(String::as_str), Some("… (more commits)"));
+    }
+
+    #[test]
+    fn inspect_branch_unique_commits_treats_missing_branch_as_safe() {
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        assert_eq!(
+            inspect_branch_unique_commits("/p/a", "gone", &[], &task).unwrap(),
+            None
+        );
+        assert_eq!(_m.process_runs().len(), 1, "no rev-list runs for a missing branch");
+    }
+
+    #[test]
+    fn inspect_branch_unique_commits_errors_when_git_fails() {
+        for fail_on in ["rev-parse", "rev-list"] {
+            let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+            _m.on_process("git", move |args, _| {
+                let joined = args.join(" ");
+                if joined.contains(fail_on) {
+                    Ok(openidea_plugin::ProcessOutput {
+                        status: Some(128),
+                        stdout: String::new(),
+                        stderr: "fatal: repository corrupt".into(),
+                    })
+                } else {
+                    Ok(ok_git(&joined))
+                }
+            });
+            let task = openidea_plugin::host::begin_task("t", false);
+            let err = inspect_branch_unique_commits("/p/a", "feat/x", &[], &task).unwrap_err();
+            assert!(
+                matches!(&err, Error::Failed(m) if m.contains("cannot inspect") && m.contains("feat/x")),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_refuses_branch_with_unique_commits_without_confirmation() {
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("rev-list") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 local work not pushed\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let err = delete(&e, "/p/a", "ws", &task).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(m) if m.contains("branch 'feat/x'")
+                && m.contains("abc1234 local work not pushed")
+                && m.contains("left its worktree and branch in place")),
+            "unexpected error: {err}"
+        );
+        let runs = _m.process_runs();
+        assert!(
+            !runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())),
+            "neither worktree nor branch is removed without confirmation"
+        );
     }
 
     #[test]
