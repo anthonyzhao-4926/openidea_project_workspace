@@ -370,15 +370,7 @@ fn delete_entry_owned(
 fn format_dirty_details(dirty: &[(String, crate::git::DirtyWorktree)]) -> String {
     dirty
         .iter()
-        .map(|(project, d)| {
-            let paths = d
-                .lines(20)
-                .into_iter()
-                .map(|line| format!("  {line}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("• {project} ({})\n{paths}", d.abs)
-        })
+        .map(|(project, d)| format!("• {}: {}", ui::basename(project), d.summary(20)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2803,6 +2795,20 @@ mod tests {
         main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"nope"}"#.into()), &inv).unwrap();
         assert!(_m.process_runs().is_empty());
         assert!(_m.notifications().is_empty());
+    }
+
+    #[test]
+    fn dirty_details_show_only_project_name_and_status_lines() {
+        let dirty = vec![(
+            "/Users/me/code_project/test-project-1".to_string(),
+            crate::git::DirtyWorktree {
+                abs: "/Users/me/code_project/.project_workspaces/ws-05aadc6c/test-project-1".into(),
+                entries: vec![" M README.md".into(), "!! .env.local".into()],
+            },
+        )];
+        let text = format_dirty_details(&dirty);
+        assert_eq!(text, "• test-project-1: M README.md; !! .env.local");
+        assert!(!text.contains("/Users/"), "full paths are omitted from the dirty summary");
     }
 
     #[test]

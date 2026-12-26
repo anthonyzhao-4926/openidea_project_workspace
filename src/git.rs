@@ -183,7 +183,12 @@ impl DirtyWorktree {
     /// The affected paths, capped at `max` entries plus a total count.
     pub fn lines(&self, max: usize) -> Vec<String> {
         let total = self.entries.len();
-        let mut lines: Vec<String> = self.entries.iter().take(max).cloned().collect();
+        let mut lines: Vec<String> = self
+            .entries
+            .iter()
+            .take(max)
+            .map(|line| line.trim().to_string())
+            .collect();
         if total > max {
             lines.push(format!("… ({} files total)", total));
         }
