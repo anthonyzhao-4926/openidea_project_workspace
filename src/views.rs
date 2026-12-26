@@ -375,43 +375,153 @@ fn format_dirty_details(dirty: &[(String, crate::git::DirtyWorktree)]) -> String
         .join("\n")
 }
 
-/// Ask the user to explicitly confirm force-removing dirty worktrees after
-/// listing every affected worktree and its files. Cancelling leaves all
-/// worktrees, branches and records untouched.
-fn confirm_force_remove(
+type BranchRisk = (String, crate::git::BranchWithUniqueCommits);
+
+/// Format plugin-created branches that contain commits not reachable from any
+/// other retained ref, listing the branch and its unique commits.
+fn format_branch_details(branches: &[BranchRisk]) -> String {
+    branches
+        .iter()
+        .map(|(project, risk)| {
+            let heading = if risk.truncated {
+                format!(
+                    "• {}: branch '{}' has more than {} commits not reachable from any other branch or tag:",
+                    ui::basename(project),
+                    risk.branch,
+                    risk.commits.len()
+                )
+            } else {
+                format!(
+                    "• {}: branch '{}' has {} commit(s) not reachable from any other branch or tag:",
+                    ui::basename(project),
+                    risk.branch,
+                    risk.commits.len()
+                )
+            };
+            let mut lines = vec![heading];
+            for commit in risk.lines() {
+                lines.push(format!("  - {commit}"));
+            }
+            lines.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Ask the user to explicitly confirm force-removing dirty worktrees and/or
+/// deleting plugin-created branches with unique commits after listing every
+/// affected worktree, branch and commit. Cancelling leaves all worktrees,
+/// branches and records untouched.
+fn force_remove_dialog(
     operation: &str,
     dirty: &[(String, crate::git::DirtyWorktree)],
-) -> Result<bool, Error> {
-    let details = format_dirty_details(dirty);
-    let noun = if dirty.len() == 1 { "worktree" } else { "worktrees" };
-    host::confirm(
-        "Force remove worktrees",
-        &format!(
-            "{operation} will permanently delete {} {noun} that contain uncommitted changes, untracked files, or ignored local files:\n\n{details}\n\nThis cannot be undone. Force remove them anyway?",
-            dirty.len()
+    branches: &[BranchRisk],
+) -> (&'static str, String) {
+    let mut sections = Vec::new();
+    if !dirty.is_empty() {
+        let noun = if dirty.len() == 1 { "worktree" } else { "worktrees" };
+        sections.push(format!(
+            "{} {noun} with uncommitted changes, untracked files, or ignored local files:\n{}",
+            dirty.len(),
+            format_dirty_details(dirty)
+        ));
+    }
+    if !branches.is_empty() {
+        let noun = if branches.len() == 1 { "branch" } else { "branches" };
+        sections.push(format!(
+            "{} plugin-created {noun} with commits not reachable from any other branch or tag:\n{}",
+            branches.len(),
+            format_branch_details(branches)
+        ));
+    }
+    let title = match (dirty.is_empty(), branches.is_empty()) {
+        (false, true) => "Force remove worktrees",
+        (true, false) => "Delete branches with unique commits",
+        _ => "Remove worktrees and delete branches",
+    };
+    let intro = match (dirty.is_empty(), branches.is_empty()) {
+        (false, true) => format!("{operation} will permanently delete the following local work:"),
+        (true, false) => format!(
+            "{operation} will permanently delete the following branches and their unique commits:"
+        ),
+        _ => format!(
+            "{operation} will permanently delete the following worktrees and branches with local work:"
+        ),
+    };
+    (
+        title,
+        format!(
+            "{intro}\n\n{}\n\nThis cannot be undone. Continue?",
+            sections.join("\n\n")
         ),
     )
 }
 
-fn cancel_force_notice(operation: &str, dirty: &[(String, crate::git::DirtyWorktree)]) -> String {
-    let details = format_dirty_details(dirty);
-    format!(
-        "{operation} was cancelled: force removal was not confirmed. The following worktree(s) with uncommitted changes, untracked files, or ignored local files were left in place:\n{details}"
-    )
+fn confirm_force_remove(
+    operation: &str,
+    dirty: &[(String, crate::git::DirtyWorktree)],
+    branches: &[BranchRisk],
+) -> Result<bool, Error> {
+    let (title, body) = force_remove_dialog(operation, dirty, branches);
+    host::confirm(title, &body)
+}
+
+fn cancel_force_notice(
+    operation: &str,
+    dirty: &[(String, crate::git::DirtyWorktree)],
+    branches: &[BranchRisk],
+) -> String {
+    let mut parts = vec![format!(
+        "{operation} was cancelled: removal was not confirmed."
+    )];
+    if !dirty.is_empty() {
+        parts.push(format!(
+            "The following worktree(s) with uncommitted changes, untracked files, or ignored local files were left in place:\n{}",
+            format_dirty_details(dirty)
+        ));
+    }
+    if !branches.is_empty() {
+        parts.push(format!(
+            "The following branch(es) with commits not reachable from other branches or tags were kept:\n{}",
+            format_branch_details(branches)
+        ));
+    }
+    parts.join("\n")
 }
 
 /// Inspect entries that are about to be deleted. Shared worktrees and
-/// ownership/status errors are reported as failures; dirty worktrees are
-/// returned so the caller can ask for one explicit force confirmation before
-/// mutating anything.
-fn collect_dirty_removals(
+/// ownership/status/branch-inspection errors are reported as failures; dirty
+/// worktrees and created branches with unique commits are returned so the
+/// caller can ask for one explicit confirmation before mutating anything.
+fn collect_cleanup_risks(
     all: &[crate::model::Workspace],
     ws_name: &str,
     ws_folder: &str,
     entries: &[crate::model::WorkspaceEntry],
     task: &host::Task,
-) -> (Vec<(String, crate::git::DirtyWorktree)>, Vec<(String, String)>) {
+) -> (
+    Vec<(String, crate::git::DirtyWorktree)>,
+    Vec<BranchRisk>,
+    Vec<(String, String)>,
+) {
+    // Branches deleted by this same operation in each source repository must
+    // not be treated as retained refs when checking reachability.
+    let mut deleted_branches: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        if entry.worktree_dir.is_some() && entry.create_branch {
+            if let Some(branch) = &entry.branch {
+                let list = deleted_branches
+                    .entry(entry.project_path.clone())
+                    .or_default();
+                if !list.iter().any(|b| b == branch) {
+                    list.push(branch.clone());
+                }
+            }
+        }
+    }
     let mut dirty = Vec::new();
+    let mut branches = Vec::new();
     let mut failures = Vec::new();
     for entry in entries {
         if let Some(other) = worktree_shared_with_other(all, ws_name, entry) {
@@ -425,10 +535,31 @@ fn collect_dirty_removals(
         match crate::git::inspect_dirty(entry, &entry.project_path, ws_folder, task) {
             Ok(Some(d)) => dirty.push((entry.project_path.clone(), d)),
             Ok(None) => {}
-            Err(err) => failures.push((ui::basename(&entry.project_path), err.to_string())),
+            Err(err) => {
+                failures.push((ui::basename(&entry.project_path), err.to_string()));
+                continue;
+            }
+        }
+        if entry.worktree_dir.is_some() && entry.create_branch {
+            if let Some(branch) = &entry.branch {
+                let excluded: &[String] = deleted_branches
+                    .get(&entry.project_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                match crate::git::inspect_branch_unique_commits(
+                    &entry.project_path,
+                    branch,
+                    excluded,
+                    task,
+                ) {
+                    Ok(Some(risk)) => branches.push((entry.project_path.clone(), risk)),
+                    Ok(None) => {}
+                    Err(err) => failures.push((ui::basename(&entry.project_path), err.to_string())),
+                }
+            }
         }
     }
-    (dirty, failures)
+    (dirty, branches, failures)
 }
 
 fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error> {
@@ -641,23 +772,26 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
     };
     let mut force_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     if exclusive {
-        let (dirty, preflight_failures) =
-            collect_dirty_removals(&all, &ws.name, &ws_folder, &ws.entries, &task);
+        let (dirty, branch_risks, preflight_failures) =
+            collect_cleanup_risks(&all, &ws.name, &ws_folder, &ws.entries, &task);
         if !preflight_failures.is_empty() {
             failures.extend(preflight_failures);
             all_ok = false;
-        } else if !dirty.is_empty() {
+        } else if !dirty.is_empty() || !branch_risks.is_empty() {
             let operation = format!("Deleting workspace '{name}'");
-            if !confirm_force_remove(&operation, &dirty)? {
+            if !confirm_force_remove(&operation, &dirty, &branch_risks)? {
                 host::notify(
                     openidea_plugin::NotificationLevel::Warning,
                     "Project Workspace",
-                    &cancel_force_notice(&operation, &dirty),
+                    &cancel_force_notice(&operation, &dirty, &branch_risks),
                 );
                 main.state = refresh_state();
                 return Ok(());
             }
             for (project, _) in &dirty {
+                force_paths.insert(project.clone());
+            }
+            for (project, _) in &branch_risks {
                 force_paths.insert(project.clone());
             }
         }
@@ -973,8 +1107,8 @@ fn update_workspace(
         })
         .cloned()
         .collect();
-    let (dirty, preflight_failures) =
-        collect_dirty_removals(&all, &old.name, &stable_folder, &removal_entries, &task);
+    let (dirty, branch_risks, preflight_failures) =
+        collect_cleanup_risks(&all, &old.name, &stable_folder, &removal_entries, &task);
     if !preflight_failures.is_empty() {
         let details = preflight_failures
             .iter()
@@ -992,18 +1126,21 @@ fn update_workspace(
         return Ok(());
     }
     let mut force_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if !dirty.is_empty() {
+    if !dirty.is_empty() || !branch_risks.is_empty() {
         let operation = format!("Updating workspace '{original_name}'");
-        if !confirm_force_remove(&operation, &dirty)? {
+        if !confirm_force_remove(&operation, &dirty, &branch_risks)? {
             host::notify(
                 openidea_plugin::NotificationLevel::Warning,
                 "Project Workspace",
-                &cancel_force_notice(&operation, &dirty),
+                &cancel_force_notice(&operation, &dirty, &branch_risks),
             );
             main.state = refresh_state();
             return Ok(());
         }
         for (project, _) in &dirty {
+            force_paths.insert(project.clone());
+        }
+        for (project, _) in &branch_risks {
             force_paths.insert(project.clone());
         }
     }
@@ -2129,6 +2266,140 @@ mod tests {
     }
 
     #[test]
+    fn dialog_update_asks_before_deleting_branch_with_unique_commits_and_cancel_keeps_it() {
+        // A clean worktree can still contain commits that exist only on its
+        // plugin-created branch. Removing it must ask first and list the branch
+        // and commits; cancelling keeps the worktree, branch and record intact.
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("for-each-ref") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "refs/heads/main\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            if joined.contains("rev-list") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 local work not pushed\ndef5678 second local commit\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(ok_proc())
+        });
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        _m.answer_next_prompt(None); // branch confirmation → cancel
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            !runs.iter().any(|r| r.args.contains(&"remove".to_string())),
+            "worktree is kept when branch deletion is not confirmed"
+        );
+        assert!(
+            !runs.iter().any(|r| r.args.contains(&"-D".to_string())),
+            "branch with unique commits is kept"
+        );
+        let rev_list = runs.iter().find(|r| r.args.contains(&"rev-list".to_string())).unwrap();
+        let not_at = rev_list.args.iter().position(|a| a == "--not");
+        assert!(
+            not_at.is_some()
+                && rev_list.args.get(not_at.unwrap() + 1).map(String::as_str) == Some("refs/heads/main")
+                && !rev_list.args.contains(&"--all".to_string())
+                && rev_list.args.iter().filter(|a| *a == "refs/heads/a-ws").count() == 1,
+            "the branch being deleted is excluded and retained refs are passed explicitly: {:?}",
+            rev_list.args
+        );
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2, "both projects remain in the workspace");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(
+            body.contains("was cancelled")
+                && body.contains("a-ws")
+                && body.contains("abc1234 local work not pushed")
+                && body.contains("def5678 second local commit"),
+            "cancellation notice must list the kept branch and its commits: {body}"
+        );
+    }
+
+    #[test]
+    fn dialog_update_deletes_branch_with_unique_commits_after_confirmation() {
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("rev-list") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 local work not pushed\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(ok_proc())
+        });
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        _m.answer_next_prompt(Some(&[])); // branch confirmation → continue
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            runs.iter().any(|r| r.args.contains(&"remove".to_string()) && r.args.contains(&"/r/a".to_string())),
+            "confirmed worktree is removed"
+        );
+        assert!(
+            runs.iter().any(|r| r.args.contains(&"-D".to_string()) && r.args.contains(&"a-ws".to_string())),
+            "confirmed branch with unique commits is deleted"
+        );
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 1);
+        assert_eq!(workspaces[0].entries[0].project_path, "/r/b");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
+    }
+
+    #[test]
+    fn dialog_update_keeps_branch_and_worktree_when_branch_check_fails() {
+        // If Git cannot determine whether the branch has unique commits, keep
+        // everything in place rather than risking unreachable local commits.
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("rev-list") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(128),
+                    stdout: String::new(),
+                    stderr: "fatal: unable to read branch history".into(),
+                });
+            }
+            Ok(ok_proc())
+        });
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string())));
+        assert!(!runs.iter().any(|r| r.args.contains(&"-D".to_string())));
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2, "workspace is unchanged when inspection fails");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(
+            body.contains("cannot inspect commits of branch") && body.contains("a-ws"),
+            "failure notice must name the branch that could not be inspected: {body}"
+        );
+    }
+
+    #[test]
     fn dialog_update_refuses_to_drop_worktree_with_initialized_submodule() {
         // Conservative submodule policy: the worktree is kept even when the
         // clean-worktree removal path would otherwise run.
@@ -2720,6 +2991,69 @@ mod tests {
     }
 
     #[test]
+    fn ws_delete_asks_before_deleting_branch_with_unique_commits_and_cancel_keeps_it() {
+        let _m = install_workspace_host("ws1");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("rev-list") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 local work not pushed\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(ok_proc())
+        });
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws"), open_entry("/r/b")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        _m.answer_next_prompt(Some(&[])); // delete workspace confirmation → true
+        _m.answer_next_prompt(None); // branch confirmation → cancel
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string())));
+        assert!(!runs.iter().any(|r| r.args.contains(&"-D".to_string())));
+        assert_eq!(crate::store::load_workspaces().len(), 1, "record kept when branch deletion is cancelled");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(
+            body.contains("was cancelled")
+                && body.contains("a-ws")
+                && body.contains("abc1234 local work not pushed"),
+            "cancellation notice must list the kept branch and commits: {body}"
+        );
+    }
+
+    #[test]
+    fn ws_delete_removes_branch_with_unique_commits_after_confirmation() {
+        let _m = install_workspace_host("ws1");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("rev-list") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 local work not pushed\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(ok_proc())
+        });
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws"), open_entry("/r/b")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        _m.answer_next_prompt(Some(&[])); // delete workspace confirmation → true
+        _m.answer_next_prompt(Some(&[])); // branch confirmation → continue
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
+        let runs = _m.process_runs();
+        assert!(runs.iter().any(|r| r.args.contains(&"remove".to_string())));
+        assert!(runs.iter().any(|r| r.args.contains(&"-D".to_string())));
+        assert!(crate::store::load_workspaces().is_empty(), "record removed after confirmed deletion");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
+    }
+
+    #[test]
     fn ws_delete_shared_case_alias_preserves_directory_and_records() {
         // Two legacy records differing only in case share one directory on a
         // case-insensitive filesystem. Ownership cannot be confirmed
@@ -2873,6 +3207,26 @@ mod tests {
         let text = format_dirty_details(&dirty);
         assert_eq!(text, "• test-project-1: M README.md; !! .env.local");
         assert!(!text.contains("/Users/"), "full paths are omitted from the dirty summary");
+    }
+
+    #[test]
+    fn force_remove_dialog_lists_unique_branches_and_commits() {
+        let branches = vec![(
+            "/Users/me/code_project/test-project-1".to_string(),
+            crate::git::BranchWithUniqueCommits {
+                branch: "a-ws".into(),
+                commits: vec!["abc1234 local work".into(), "def5678 follow-up".into()],
+                truncated: false,
+            },
+        )];
+        let (title, body) = force_remove_dialog("Updating workspace 'ws'", &[], &branches);
+        assert_eq!(title, "Delete branches with unique commits");
+        assert!(body.contains("a-ws"));
+        assert!(body.contains("abc1234 local work"));
+        assert!(body.contains("def5678 follow-up"));
+        assert!(body.contains("permanently delete"));
+        assert!(!body.contains("/Users/"), "full paths are omitted from the branch summary");
+        assert!(body.contains("test-project-1"));
     }
 
     #[test]
