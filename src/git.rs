@@ -285,6 +285,30 @@ impl BranchWithUniqueCommits {
     }
 }
 
+/// Commits reachable only from a worktree's detached HEAD (not from any
+/// retained branch, remote-tracking branch, tag or stash). Removing the
+/// worktree deletes its HEAD/reflog, so callers must list these commits and
+/// get explicit confirmation, or keep the worktree in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetachedHeadWithUniqueCommits {
+    pub commits: Vec<String>,
+    pub truncated: bool,
+}
+
+impl DetachedHeadWithUniqueCommits {
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = self.commits.clone();
+        if self.truncated {
+            lines.push("… (more commits)".to_string());
+        }
+        lines
+    }
+
+    pub fn summary(&self) -> String {
+        self.lines().join("; ")
+    }
+}
+
 /// Check whether deleting `branch` would make commits unreachable. Runs
 /// `git rev-list --oneline` for the branch excluding itself and every branch
 /// in `branches_being_deleted`, so commits still reachable from any retained
@@ -395,6 +419,158 @@ pub fn inspect_branch_unique_commits(
     Ok(Some(BranchWithUniqueCommits { branch: branch.to_string(), commits, truncated }))
 }
 
+/// Check whether a worktree's detached HEAD has commits not reachable from
+/// any retained ref (other local branches, remote-tracking refs, tags,
+/// stashes; refs of branches being deleted in the same operation are not
+/// retained). `Ok(None)` means the worktree is attached to a branch, has no
+/// HEAD commit, is missing, or has no unique commits. `Err` means inspection
+/// failed and callers must keep the worktree in place.
+pub fn inspect_detached_head_unique_commits(
+    entry: &WorkspaceEntry,
+    project_path: &str,
+    workspace_folder: &str,
+    branches_being_deleted: &[String],
+    task: &host::Task,
+) -> Result<Option<DetachedHeadWithUniqueCommits>, Error> {
+    let Some(rel) = &entry.worktree_dir else {
+        return Ok(None);
+    };
+    let abs = recorded_worktree_abs(rel, project_path, workspace_folder)?;
+    detached_head_unique_commits(&abs, project_path, branches_being_deleted, task)
+}
+
+fn detached_head_unique_commits(
+    worktree_abs: &str,
+    project_path: &str,
+    branches_being_deleted: &[String],
+    task: &host::Task,
+) -> Result<Option<DetachedHeadWithUniqueCommits>, Error> {
+    let sym = run_args(
+        worktree_abs,
+        &["symbolic-ref".into(), "-q".into(), "--short".into(), "HEAD".into()],
+        task,
+        true,
+    )?;
+    match sym.status {
+        Some(0) => return Ok(None),
+        Some(1) => {}
+        other => {
+            let stderr = sym.stderr.trim();
+            let lower = stderr.to_lowercase();
+            if lower.contains("cannot change to")
+                || lower.contains("no such file or directory")
+                || lower.contains("does not exist")
+            {
+                return Ok(None);
+            }
+            return Err(Error::Failed(format!(
+                "cannot inspect HEAD of worktree '{worktree_abs}' before removal; left it in place: {}",
+                if stderr.is_empty() {
+                    format!("git symbolic-ref failed (status {other:?})")
+                } else {
+                    stderr.to_string()
+                }
+            )));
+        }
+    }
+    let head = run_args(
+        worktree_abs,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            "HEAD".into(),
+        ],
+        task,
+        true,
+    )?;
+    match head.status {
+        Some(0) => {}
+        Some(1) => return Ok(None),
+        other => {
+            let stderr = head.stderr.trim();
+            let lower = stderr.to_lowercase();
+            if lower.contains("cannot change to")
+                || lower.contains("no such file or directory")
+                || lower.contains("does not exist")
+            {
+                return Ok(None);
+            }
+            return Err(Error::Failed(format!(
+                "cannot inspect detached HEAD of worktree '{worktree_abs}' before removal; left it in place: {}",
+                if stderr.is_empty() {
+                    format!("git rev-parse failed (status {other:?})")
+                } else {
+                    stderr.to_string()
+                }
+            )));
+        }
+    }
+    let refs_out = run_args(
+        project_path,
+        &["for-each-ref".into(), "--format=%(refname)".into()],
+        task,
+        true,
+    )?;
+    if refs_out.status != Some(0) {
+        let stderr = refs_out.stderr.trim();
+        return Err(Error::Failed(format!(
+            "cannot inspect refs before removing detached HEAD in worktree '{worktree_abs}'; left it in place: {}",
+            if stderr.is_empty() {
+                format!("git for-each-ref failed (status {:?})", refs_out.status)
+            } else {
+                stderr.to_string()
+            }
+        )));
+    }
+    let excluded: std::collections::HashSet<String> = branches_being_deleted
+        .iter()
+        .map(|b| format!("refs/heads/{b}"))
+        .collect();
+    let retained_refs: Vec<String> = refs_out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !excluded.contains(*l))
+        .map(str::to_string)
+        .collect();
+    let mut args: Vec<String> = vec![
+        "rev-list".into(),
+        "--oneline".into(),
+        format!("--max-count={}", MAX_UNIQUE_BRANCH_COMMITS + 1),
+        "HEAD".into(),
+    ];
+    if !retained_refs.is_empty() {
+        args.push("--not".into());
+        args.extend(retained_refs);
+    }
+    let out = run_args(worktree_abs, &args, task, true)?;
+    if out.status != Some(0) {
+        let stderr = out.stderr.trim();
+        return Err(Error::Failed(format!(
+            "cannot inspect commits of detached HEAD in worktree '{worktree_abs}' before removal; left it in place: {}",
+            if stderr.is_empty() {
+                format!("git rev-list failed (status {:?})", out.status)
+            } else {
+                stderr.to_string()
+            }
+        )));
+    }
+    let lines: Vec<String> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let truncated = lines.len() > MAX_UNIQUE_BRANCH_COMMITS;
+    let commits = lines.into_iter().take(MAX_UNIQUE_BRANCH_COMMITS).collect();
+    Ok(Some(DetachedHeadWithUniqueCommits { commits, truncated }))
+}
+
 /// Inspect one entry's worktree for uncommitted changes, untracked files, or
 /// Git-ignored local files. Returns `None` for an open-mode entry, a clean
 /// worktree, or a missing worktree directory; `Err` when ownership or status
@@ -481,6 +657,23 @@ pub fn delete_with_force(
                         )));
                     }
                 }
+            }
+            let deleted_branches: Vec<String> = if entry.create_branch {
+                entry.branch.iter().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(unique) = inspect_detached_head_unique_commits(
+                entry,
+                project_path,
+                workspace_folder,
+                &deleted_branches,
+                task,
+            )? {
+                return Err(Error::Failed(format!(
+                    "worktree '{abs}' is on a detached HEAD with commits not reachable from any other branch or tag ({}); left it in place. Create a branch to keep them, or remove it manually first.",
+                    unique.summary()
+                )));
             }
         }
         remove_worktree(project_path, &abs, task)?;
@@ -966,7 +1159,7 @@ mod tests {
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
         let owned = owned_ws_a();
-        assert_eq!(runs.len(), 7);
+        assert_eq!(runs.len(), 8);
         assert_eq!(runs[0].args, vec!["-C", &owned, "submodule", "status", "--recursive"]);
         assert_eq!(
             runs[1].args,
@@ -993,8 +1186,12 @@ mod tests {
                 "refs/heads/main"
             ]
         );
-        assert_eq!(runs[5].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
-        assert_eq!(runs[6].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
+        assert_eq!(
+            runs[5].args,
+            vec!["-C", &owned, "symbolic-ref", "-q", "--short", "HEAD"]
+        );
+        assert_eq!(runs[6].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
+        assert_eq!(runs[7].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
     }
 
     #[test]
@@ -1018,7 +1215,7 @@ mod tests {
         let e = delete_entry(Some("ws/a"), Some("main"), false);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 3, "submodule guard, status check then worktree remove");
+        assert_eq!(runs.len(), 4, "submodule guard, status check, HEAD check then worktree remove");
         assert!(runs.iter().any(|r| r.args.contains(&"remove".to_string())));
         assert!(!runs.iter().any(|r| r.args.contains(&"branch".to_string())));
     }
@@ -1048,8 +1245,8 @@ mod tests {
         let runs = _m.process_runs();
         assert_eq!(
             runs.len(),
-            7,
-            "submodule guard, status check, branch safety check, tolerated removal, then branch -D"
+            8,
+            "submodule guard, status check, branch safety check, HEAD check, tolerated removal, then branch -D"
         );
         assert!(runs.iter().any(|r| r.args.contains(&"branch".to_string())));
     }
@@ -1178,6 +1375,173 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn inspect_detached_head_unique_commits_lists_commits_from_head() {
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("symbolic-ref") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("rev-parse") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "0123456789abcdef\n".into(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("for-each-ref") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "refs/heads/main\nrefs/heads/feat/x\nrefs/tags/v1\n".into(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("rev-list") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 detached work\ndef5678 follow-up\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let heads = inspect_detached_head_unique_commits(&e, "/p/a", "ws", &["feat/x".to_string()], &task)
+            .unwrap()
+            .unwrap();
+        assert_eq!(heads.commits, vec!["abc1234 detached work", "def5678 follow-up"]);
+        assert!(!heads.truncated);
+        let runs = _m.process_runs();
+        assert_eq!(runs.len(), 4);
+        let owned = owned_ws_a();
+        assert_eq!(
+            runs[0].args,
+            vec!["-C", &owned, "symbolic-ref", "-q", "--short", "HEAD"]
+        );
+        assert_eq!(
+            runs[1].args,
+            vec!["-C", &owned, "rev-parse", "--verify", "--quiet", "HEAD"]
+        );
+        assert_eq!(runs[2].args, vec!["-C", "/p/a", "for-each-ref", "--format=%(refname)"]);
+        assert_eq!(
+            runs[3].args,
+            vec![
+                "-C",
+                &owned,
+                "rev-list",
+                "--oneline",
+                "--max-count=11",
+                "HEAD",
+                "--not",
+                "refs/heads/main",
+                "refs/tags/v1"
+            ],
+            "the branch being deleted is excluded and retained refs are passed explicitly"
+        );
+    }
+
+    #[test]
+    fn inspect_detached_head_ignores_attached_worktree() {
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "feat/x\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        assert_eq!(
+            inspect_detached_head_unique_commits(&e, "/p/a", "ws", &[], &task).unwrap(),
+            None
+        );
+        assert_eq!(_m.process_runs().len(), 1, "an attached branch needs only the symbolic-ref check");
+    }
+
+    #[test]
+    fn inspect_detached_head_reports_failures() {
+        for fail_on in ["symbolic-ref", "rev-parse", "for-each-ref", "rev-list"] {
+            let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+            _m.on_process("git", move |args, _| {
+                let joined = args.join(" ");
+                if joined.contains("symbolic-ref") && fail_on != "symbolic-ref" {
+                    return Ok(openidea_plugin::ProcessOutput {
+                        status: Some(1),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains(fail_on) {
+                    return Ok(openidea_plugin::ProcessOutput {
+                        status: Some(128),
+                        stdout: String::new(),
+                        stderr: "fatal: repository corrupt".into(),
+                    });
+                }
+                Ok(ok_git(&joined))
+            });
+            let task = openidea_plugin::host::begin_task("t", false);
+            let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+            let err = inspect_detached_head_unique_commits(&e, "/p/a", "ws", &[], &task).unwrap_err();
+            assert!(
+                matches!(&err, Error::Failed(m) if m.contains("cannot inspect")),
+                "fail_on {fail_on}: unexpected error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_refuses_detached_head_with_unique_commits_without_confirmation() {
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("symbolic-ref") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("for-each-ref") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "refs/heads/main\n".into(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("rev-list") {
+                if args.contains(&"HEAD".to_string()) {
+                    Ok(openidea_plugin::ProcessOutput {
+                        status: Some(0),
+                        stdout: "abc1234 detached local work\n".into(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    Ok(ok_git(&joined))
+                }
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let err = delete(&e, "/p/a", "ws", &task).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(m) if m.contains("detached HEAD")
+                && m.contains("abc1234 detached local work")
+                && m.contains("left it in place")),
+            "unexpected error: {err}"
+        );
+        let runs = _m.process_runs();
+        assert!(
+            !runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())),
+            "neither worktree nor branch is removed without confirmation"
+        );
     }
 
     #[test]

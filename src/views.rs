@@ -376,6 +376,7 @@ fn format_dirty_details(dirty: &[(String, crate::git::DirtyWorktree)]) -> String
 }
 
 type BranchRisk = (String, crate::git::BranchWithUniqueCommits);
+type DetachedHeadRisk = (String, crate::git::DetachedHeadWithUniqueCommits);
 
 /// Format plugin-created branches that contain commits not reachable from any
 /// other retained ref, listing the branch and its unique commits.
@@ -408,6 +409,34 @@ fn format_branch_details(branches: &[BranchRisk]) -> String {
         .join("\n")
 }
 
+/// Format detached HEAD worktrees with commits not reachable from any other
+/// retained ref.
+fn format_detached_head_details(heads: &[DetachedHeadRisk]) -> String {
+    heads
+        .iter()
+        .map(|(project, risk)| {
+            let count = risk.commits.len();
+            let heading = if risk.truncated {
+                format!(
+                    "• {}: detached HEAD has more than {count} commit(s) not reachable from any other branch or tag:",
+                    ui::basename(project)
+                )
+            } else {
+                format!(
+                    "• {}: detached HEAD has {count} commit(s) not reachable from any other branch or tag:",
+                    ui::basename(project)
+                )
+            };
+            let mut lines = vec![heading];
+            for commit in risk.lines() {
+                lines.push(format!("  - {commit}"));
+            }
+            lines.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Ask the user to explicitly confirm force-removing dirty worktrees and/or
 /// deleting plugin-created branches with unique commits after listing every
 /// affected worktree, branch and commit. Cancelling leaves all worktrees,
@@ -416,6 +445,7 @@ fn force_remove_dialog(
     operation: &str,
     dirty: &[(String, crate::git::DirtyWorktree)],
     branches: &[BranchRisk],
+    detached_heads: &[DetachedHeadRisk],
 ) -> (&'static str, String) {
     let mut sections = Vec::new();
     if !dirty.is_empty() {
@@ -434,15 +464,32 @@ fn force_remove_dialog(
             format_branch_details(branches)
         ));
     }
-    let title = match (dirty.is_empty(), branches.is_empty()) {
-        (false, true) => "Force remove worktrees",
-        (true, false) => "Delete branches with unique commits",
+    if !detached_heads.is_empty() {
+        let noun = if detached_heads.len() == 1 {
+            "detached HEAD"
+        } else {
+            "detached HEADs"
+        };
+        sections.push(format!(
+            "{} {noun} with commits not reachable from any other branch or tag:\n{}",
+            detached_heads.len(),
+            format_detached_head_details(detached_heads)
+        ));
+    }
+    let title = match (dirty.is_empty(), branches.is_empty(), detached_heads.is_empty()) {
+        (false, true, true) => "Force remove worktrees",
+        (true, false, true) => "Delete branches with unique commits",
+        (true, true, false) => "Remove detached HEAD with unique commits",
+        (true, false, false) => "Remove branches and detached HEAD with unique commits",
         _ => "Remove worktrees and delete branches",
     };
-    let intro = match (dirty.is_empty(), branches.is_empty()) {
-        (false, true) => format!("{operation} will permanently delete the following local work:"),
-        (true, false) => format!(
+    let intro = match (dirty.is_empty(), branches.is_empty(), detached_heads.is_empty()) {
+        (false, true, true) => format!("{operation} will permanently delete the following local work:"),
+        (true, false, true) => format!(
             "{operation} will permanently delete the following branches and their unique commits:"
+        ),
+        (true, true, false) => format!(
+            "{operation} will permanently delete the following detached HEAD worktrees and their unique commits:"
         ),
         _ => format!(
             "{operation} will permanently delete the following worktrees and branches with local work:"
@@ -461,8 +508,9 @@ fn confirm_force_remove(
     operation: &str,
     dirty: &[(String, crate::git::DirtyWorktree)],
     branches: &[BranchRisk],
+    detached_heads: &[DetachedHeadRisk],
 ) -> Result<bool, Error> {
-    let (title, body) = force_remove_dialog(operation, dirty, branches);
+    let (title, body) = force_remove_dialog(operation, dirty, branches, detached_heads);
     host::confirm(title, &body)
 }
 
@@ -470,6 +518,7 @@ fn cancel_force_notice(
     operation: &str,
     dirty: &[(String, crate::git::DirtyWorktree)],
     branches: &[BranchRisk],
+    detached_heads: &[DetachedHeadRisk],
 ) -> String {
     let mut parts = vec![format!(
         "{operation} was cancelled: removal was not confirmed."
@@ -484,6 +533,12 @@ fn cancel_force_notice(
         parts.push(format!(
             "The following branch(es) with commits not reachable from other branches or tags were kept:\n{}",
             format_branch_details(branches)
+        ));
+    }
+    if !detached_heads.is_empty() {
+        parts.push(format!(
+            "The following detached HEAD worktree(s) with unique commits were kept:\n{}",
+            format_detached_head_details(detached_heads)
         ));
     }
     parts.join("\n")
@@ -502,6 +557,7 @@ fn collect_cleanup_risks(
 ) -> (
     Vec<(String, crate::git::DirtyWorktree)>,
     Vec<BranchRisk>,
+    Vec<DetachedHeadRisk>,
     Vec<(String, String)>,
 ) {
     // Branches deleted by this same operation in each source repository must
@@ -522,6 +578,7 @@ fn collect_cleanup_risks(
     }
     let mut dirty = Vec::new();
     let mut branches = Vec::new();
+    let mut detached_heads = Vec::new();
     let mut failures = Vec::new();
     for entry in entries {
         if let Some(other) = worktree_shared_with_other(all, ws_name, entry) {
@@ -540,12 +597,12 @@ fn collect_cleanup_risks(
                 continue;
             }
         }
+        let excluded: &[String] = deleted_branches
+            .get(&entry.project_path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if entry.worktree_dir.is_some() && entry.create_branch {
             if let Some(branch) = &entry.branch {
-                let excluded: &[String] = deleted_branches
-                    .get(&entry.project_path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
                 match crate::git::inspect_branch_unique_commits(
                     &entry.project_path,
                     branch,
@@ -558,8 +615,19 @@ fn collect_cleanup_risks(
                 }
             }
         }
+        match crate::git::inspect_detached_head_unique_commits(
+            entry,
+            &entry.project_path,
+            ws_folder,
+            excluded,
+            task,
+        ) {
+            Ok(Some(risk)) => detached_heads.push((entry.project_path.clone(), risk)),
+            Ok(None) => {}
+            Err(err) => failures.push((ui::basename(&entry.project_path), err.to_string())),
+        }
     }
-    (dirty, branches, failures)
+    (dirty, branches, detached_heads, failures)
 }
 
 fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error> {
@@ -772,18 +840,18 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
     };
     let mut force_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     if exclusive {
-        let (dirty, branch_risks, preflight_failures) =
+        let (dirty, branch_risks, detached_head_risks, preflight_failures) =
             collect_cleanup_risks(&all, &ws.name, &ws_folder, &ws.entries, &task);
         if !preflight_failures.is_empty() {
             failures.extend(preflight_failures);
             all_ok = false;
-        } else if !dirty.is_empty() || !branch_risks.is_empty() {
+        } else if !dirty.is_empty() || !branch_risks.is_empty() || !detached_head_risks.is_empty() {
             let operation = format!("Deleting workspace '{name}'");
-            if !confirm_force_remove(&operation, &dirty, &branch_risks)? {
+            if !confirm_force_remove(&operation, &dirty, &branch_risks, &detached_head_risks)? {
                 host::notify(
                     openidea_plugin::NotificationLevel::Warning,
                     "Project Workspace",
-                    &cancel_force_notice(&operation, &dirty, &branch_risks),
+                    &cancel_force_notice(&operation, &dirty, &branch_risks, &detached_head_risks),
                 );
                 main.state = refresh_state();
                 return Ok(());
@@ -792,6 +860,9 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
                 force_paths.insert(project.clone());
             }
             for (project, _) in &branch_risks {
+                force_paths.insert(project.clone());
+            }
+            for (project, _) in &detached_head_risks {
                 force_paths.insert(project.clone());
             }
         }
@@ -1107,7 +1178,7 @@ fn update_workspace(
         })
         .cloned()
         .collect();
-    let (dirty, branch_risks, preflight_failures) =
+    let (dirty, branch_risks, detached_head_risks, preflight_failures) =
         collect_cleanup_risks(&all, &old.name, &stable_folder, &removal_entries, &task);
     if !preflight_failures.is_empty() {
         let details = preflight_failures
@@ -1126,13 +1197,13 @@ fn update_workspace(
         return Ok(());
     }
     let mut force_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if !dirty.is_empty() || !branch_risks.is_empty() {
+    if !dirty.is_empty() || !branch_risks.is_empty() || !detached_head_risks.is_empty() {
         let operation = format!("Updating workspace '{original_name}'");
-        if !confirm_force_remove(&operation, &dirty, &branch_risks)? {
+        if !confirm_force_remove(&operation, &dirty, &branch_risks, &detached_head_risks)? {
             host::notify(
                 openidea_plugin::NotificationLevel::Warning,
                 "Project Workspace",
-                &cancel_force_notice(&operation, &dirty, &branch_risks),
+                &cancel_force_notice(&operation, &dirty, &branch_risks, &detached_head_risks),
             );
             main.state = refresh_state();
             return Ok(());
@@ -1141,6 +1212,9 @@ fn update_workspace(
             force_paths.insert(project.clone());
         }
         for (project, _) in &branch_risks {
+            force_paths.insert(project.clone());
+        }
+        for (project, _) in &detached_head_risks {
             force_paths.insert(project.clone());
         }
     }
@@ -2399,6 +2473,114 @@ mod tests {
         );
     }
 
+    fn detached_head_git_mock(args: &[String], fail_head_check: bool) -> openidea_plugin::ProcessOutput {
+        let joined = args.join(" ");
+        if fail_head_check && joined.contains("symbolic-ref") {
+            return openidea_plugin::ProcessOutput {
+                status: Some(128),
+                stdout: String::new(),
+                stderr: "fatal: cannot inspect detached head".into(),
+            };
+        }
+        if joined.contains("submodule status") || joined.contains("status") {
+            return ok_proc();
+        }
+        if joined.contains("symbolic-ref") {
+            return openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+        }
+        if joined.contains("for-each-ref") {
+            return openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "refs/heads/main\n".into(),
+                stderr: String::new(),
+            };
+        }
+        if joined.contains("rev-list") {
+            if args.contains(&"HEAD".to_string()) {
+                return openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "abc1234 detached work\ndef5678 follow-up\n".into(),
+                    stderr: String::new(),
+                };
+            }
+            return ok_proc();
+        }
+        ok_proc()
+    }
+
+    #[test]
+    fn dialog_update_asks_before_removing_detached_head_with_unique_commits() {
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| Ok(detached_head_git_mock(args, false)));
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        _m.answer_next_prompt(None); // detached HEAD confirmation → cancel
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            !runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())),
+            "detached HEAD worktree and branch are kept when confirmation is cancelled"
+        );
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2, "workspace is unchanged after cancel");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(
+            body.contains("was cancelled")
+                && body.contains("detached HEAD")
+                && body.contains("abc1234 detached work")
+                && body.contains("def5678 follow-up"),
+            "cancellation notice must list the kept detached HEAD commits: {body}"
+        );
+    }
+
+    #[test]
+    fn dialog_update_removes_detached_head_after_confirmation() {
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| Ok(detached_head_git_mock(args, false)));
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        _m.answer_next_prompt(Some(&[])); // detached HEAD confirmation → continue
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            runs.iter().any(|r| r.args.contains(&"remove".to_string()) && r.args.contains(&"/r/a".to_string())),
+            "confirmed detached HEAD worktree is removed"
+        );
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 1);
+        assert_eq!(workspaces[0].entries[0].project_path, "/r/b");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
+    }
+
+    #[test]
+    fn dialog_update_keeps_worktree_when_detached_head_check_fails() {
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| Ok(detached_head_git_mock(args, true)));
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2, "workspace is unchanged when HEAD inspection fails");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        assert!(_m.notifications()[0].body.contains("cannot inspect HEAD"));
+    }
+
     #[test]
     fn dialog_update_refuses_to_drop_worktree_with_initialized_submodule() {
         // Conservative submodule policy: the worktree is kept even when the
@@ -3026,6 +3208,30 @@ mod tests {
     }
 
     #[test]
+    fn ws_delete_asks_before_removing_detached_head_with_unique_commits_and_cancel_keeps_it() {
+        let _m = install_workspace_host("ws1");
+        _m.on_process("git", |args, _| Ok(detached_head_git_mock(args, false)));
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws"), open_entry("/r/b")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        _m.answer_next_prompt(Some(&[])); // delete workspace confirmation → true
+        _m.answer_next_prompt(None); // detached HEAD confirmation → cancel
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
+        assert_eq!(crate::store::load_workspaces().len(), 1, "record kept when detached HEAD removal is cancelled");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(
+            body.contains("was cancelled")
+                && body.contains("detached HEAD")
+                && body.contains("abc1234 detached work"),
+            "cancellation notice must list the kept detached HEAD commits: {body}"
+        );
+    }
+
+    #[test]
     fn ws_delete_removes_branch_with_unique_commits_after_confirmation() {
         let _m = install_workspace_host("ws1");
         _m.on_process("git", |args, _| {
@@ -3219,7 +3425,7 @@ mod tests {
                 truncated: false,
             },
         )];
-        let (title, body) = force_remove_dialog("Updating workspace 'ws'", &[], &branches);
+        let (title, body) = force_remove_dialog("Updating workspace 'ws'", &[], &branches, &[]);
         assert_eq!(title, "Delete branches with unique commits");
         assert!(body.contains("a-ws"));
         assert!(body.contains("abc1234 local work"));
@@ -3227,6 +3433,24 @@ mod tests {
         assert!(body.contains("permanently delete"));
         assert!(!body.contains("/Users/"), "full paths are omitted from the branch summary");
         assert!(body.contains("test-project-1"));
+    }
+
+    #[test]
+    fn force_remove_dialog_lists_detached_head_commits() {
+        let heads = vec![(
+            "/Users/me/code_project/test-project-1".to_string(),
+            crate::git::DetachedHeadWithUniqueCommits {
+                commits: vec!["abc1234 detached work".into(), "def5678 follow-up".into()],
+                truncated: false,
+            },
+        )];
+        let (title, body) = force_remove_dialog("Updating workspace 'ws'", &[], &[], &heads);
+        assert_eq!(title, "Remove detached HEAD with unique commits");
+        assert!(body.contains("detached HEAD"));
+        assert!(body.contains("abc1234 detached work"));
+        assert!(body.contains("def5678 follow-up"));
+        assert!(body.contains("test-project-1"));
+        assert!(!body.contains("/Users/"), "full paths are omitted from the detached HEAD summary");
     }
 
     #[test]
