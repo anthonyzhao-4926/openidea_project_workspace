@@ -13,7 +13,9 @@ use openidea_plugin::{FileKind, host};
 use std::collections::HashSet;
 
 /// Scan the workspaces root for OpenIdea workspace folders that are not
-/// already represented in `existing`.
+/// already represented in `existing` and have complete
+/// `.project_workspace/branch.json` metadata. Folders without that metadata
+/// are skipped rather than recovered partially.
 ///
 /// Matching is by folder identifier (case-insensitive) and display name, so
 /// records that are already stored — including an intentionally deleted
@@ -65,8 +67,10 @@ pub fn recover_workspaces(existing: &[Workspace]) -> Vec<Workspace> {
         if known_names.contains(&name_key) {
             continue;
         }
-        let metadata = workspace_file::read_branch_metadata(&folder).ok().flatten();
-        let entries = recover_entries(&folder, &manifest.projects, metadata.as_ref());
+        let Ok(Some(metadata)) = workspace_file::read_branch_metadata(&folder) else {
+            continue;
+        };
+        let entries = recover_entries(&folder, &manifest.projects, &metadata);
         known_folders.insert(folder_id);
         known_names.insert(name_key);
         recovered.push(Workspace {
@@ -82,14 +86,12 @@ pub fn recover_workspaces(existing: &[Workspace]) -> Vec<Workspace> {
 fn recover_entries(
     folder: &str,
     projects: &[String],
-    metadata: Option<&BranchMetadata>,
+    metadata: &BranchMetadata,
 ) -> Vec<WorkspaceEntry> {
     let mut recorded: std::collections::HashMap<String, WorkspaceEntry> = std::collections::HashMap::new();
-    if let Some(meta) = metadata {
-        for entry in &meta.entries {
-            if metadata_entry_valid(folder, entry) {
-                recorded.insert(workspace_file::entry_root(entry), entry.clone());
-            }
+    for entry in &metadata.entries {
+        if metadata_entry_valid(folder, entry) {
+            recorded.insert(workspace_file::entry_root(entry), entry.clone());
         }
     }
     let mut entries = Vec::new();
@@ -266,6 +268,24 @@ mod tests {
             "历史工作区",
             &["/r/a".to_string(), "/r/b".to_string()],
         )]);
+        add_branch_metadata(
+            &_m,
+            "ws-folder",
+            &[
+                WorkspaceEntry {
+                    project_path: "/r/a".into(),
+                    worktree_dir: None,
+                    branch: None,
+                    create_branch: false,
+                },
+                WorkspaceEntry {
+                    project_path: "/r/b".into(),
+                    worktree_dir: None,
+                    branch: None,
+                    create_branch: false,
+                },
+            ],
+        );
         let got = recover_workspaces(&[]);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].name, "历史工作区");
@@ -290,10 +310,32 @@ mod tests {
     }
 
     #[test]
+    fn skips_workspace_without_branch_metadata() {
+        // A workspace can only be recovered when its complete branch
+        // metadata exists; a manifest alone is not enough.
+        let _m = install_with_manifests(&[(
+            "ws-folder",
+            "历史工作区",
+            &["/r/a".to_string()],
+        )]);
+        assert!(recover_workspaces(&[]).is_empty());
+    }
+
+    #[test]
     fn recovers_worktree_entry_with_source_repo_and_branch() {
         let root = crate::settings::workspaces_root();
         let wt = format!("{root}/ws-folder/a");
         let _m = install_with_manifests(&[("ws-folder", "ws", &[wt.clone()])]);
+        add_branch_metadata(
+            &_m,
+            "ws-folder",
+            &[WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: Some("ws-folder/a".into()),
+                branch: Some("feat/x".into()),
+                create_branch: false,
+            }],
+        );
         let list = format!(
             "worktree /r/a\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\n\
              worktree {wt}\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/feat/x\n\n"
@@ -448,6 +490,10 @@ mod tests {
         let root = crate::settings::workspaces_root();
         let wt = format!("{root}/ws-folder/a");
         let _m = install_with_manifests(&[("ws-folder", "ws", &[wt.clone()])]);
+        // Metadata exists but does not list this worktree entry, so the
+        // git-based fallback runs and degrades to a plain project when git
+        // cannot read the worktree.
+        add_branch_metadata(&_m, "ws-folder", &[]);
         _m.on_process("git", |_, _| {
             Ok(ProcessOutput {
                 status: Some(128),
@@ -490,6 +536,16 @@ mod tests {
             ("ws-other", "taken", &["/r/b".to_string()]),
             ("ws-new", "fresh", &[format!("{root}/ws-new/a")]),
         ]);
+        add_branch_metadata(
+            &_m,
+            "ws-new",
+            &[WorkspaceEntry {
+                project_path: format!("{root}/ws-new/a"),
+                worktree_dir: None,
+                branch: None,
+                create_branch: false,
+            }],
+        );
         let list = format!(
             "worktree /r/a\nHEAD 1\nbranch refs/heads/main\n\n\
              worktree {root}/ws-new/a\nHEAD 2\nbranch refs/heads/fresh\n\n"
@@ -520,6 +576,16 @@ mod tests {
         _m.add_external_file(
             &format!("{root}/valid/.openidea/workspace.json"),
             &manifest_json("valid", &["/r/a".to_string()]),
+        );
+        add_branch_metadata(
+            &_m,
+            "valid",
+            &[WorkspaceEntry {
+                project_path: "/r/a".into(),
+                worktree_dir: None,
+                branch: None,
+                create_branch: false,
+            }],
         );
         let got = recover_workspaces(&[]);
         assert_eq!(got.len(), 1);
@@ -552,6 +618,16 @@ mod tests {
         _m.add_external_file(
             &format!("{root}/{random}/.openidea/workspace.json"),
             &manifest_json("历史", &["/r/b".to_string()]),
+        );
+        add_branch_metadata(
+            &_m,
+            random,
+            &[WorkspaceEntry {
+                project_path: "/r/b".into(),
+                worktree_dir: None,
+                branch: None,
+                create_branch: false,
+            }],
         );
         let got = crate::store::load_workspaces();
         assert_eq!(got.len(), 2);
