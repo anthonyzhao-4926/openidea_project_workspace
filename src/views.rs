@@ -1888,6 +1888,42 @@ mod tests {
     }
 
     #[test]
+    fn dialog_update_refuses_to_drop_worktree_with_ignored_local_files() {
+        // A worktree containing only Git-ignored files (for example a local
+        // env config) must also be kept when editing removes the project.
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "!! .env.local\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: if joined.contains("symbolic-ref") { "origin/main\n".into() } else { String::new() },
+                stderr: String::new(),
+            })
+        });
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string())), "worktree with ignored file is not removed");
+        assert!(!runs.iter().any(|r| r.args.contains(&"-D".to_string())), "its branch is not deleted");
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2, "the project with ignored local files is kept in the workspace");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(body.contains("ignored local files") && body.contains(".env.local"));
+    }
+
+    #[test]
     fn dialog_update_removal_succeeds_when_branch_already_missing() {
         // Removing an entry whose worktree is gone and whose branch was
         // already deleted must succeed: the workspace drops the project and
@@ -2374,6 +2410,34 @@ mod tests {
         assert_eq!(_m.notifications().len(), 1);
         assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
         assert!(_m.notifications()[0].body.contains("WIP.txt"));
+    }
+
+    #[test]
+    fn ws_delete_refuses_worktree_with_only_ignored_files() {
+        let _m = install_workspace_host("ws1");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "!! .env.local\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        _m.answer_next_prompt(Some(&[])); // confirm → true
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string())));
+        assert_eq!(crate::store::load_workspaces().len(), 1, "record kept while ignored files remain");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(body.contains("ignored local files") && body.contains(".env.local"));
     }
 
     #[test]
