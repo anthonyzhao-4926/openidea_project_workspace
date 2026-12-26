@@ -171,11 +171,12 @@ fn run_args(
     host::run_process("git", &args, None)
 }
 
-/// Delete one entry's on-disk artifacts: `git worktree remove --force <abs>`
-/// for a worktree entry (removes the whole worktree folder and its files plus
-/// git's worktree metadata), then `git branch -D <branch>` when the entry
-/// created its branch (create_branch). An open-mode entry has no artifacts
-/// and returns `Ok(())` without running git.
+/// Delete one entry's on-disk artifacts: first verify the worktree has no
+/// uncommitted changes, untracked files, or ignored local files, then
+/// `git worktree remove --force <abs>` for a worktree entry (removes the worktree
+/// folder plus git's worktree metadata), then `git branch -D <branch>` when
+/// the entry created its branch (create_branch). An open-mode entry has no
+/// artifacts and returns `Ok(())` without running git.
 ///
 /// The recorded worktree must be the exact path owned by
 /// `workspace_folder` for `project_path`; any other recorded path is refused
@@ -211,13 +212,20 @@ pub fn delete(
     Ok(())
 }
 
-/// Refuse to force-remove a worktree that has uncommitted changes or
-/// untracked files. A missing worktree directory is tolerated so cleanup of
-/// an already-removed worktree still works.
+/// Refuse to force-remove a worktree that has uncommitted changes, untracked
+/// files, or Git-ignored local files. Ignored files are included because
+/// `worktree remove --force` would delete them too (for example local `.env`
+/// files). A missing worktree directory is tolerated so cleanup of an
+/// already-removed worktree still works.
 fn ensure_worktree_clean(abs: &str, task: &host::Task) -> Result<(), Error> {
     let out = run_args(
         abs,
-        &["status".into(), "--porcelain".into(), "--untracked-files=normal".into()],
+        &[
+            "status".into(),
+            "--porcelain".into(),
+            "--untracked-files=normal".into(),
+            "--ignored=traditional".into(),
+        ],
         task,
         true,
     )?;
@@ -233,7 +241,7 @@ fn ensure_worktree_clean(abs: &str, task: &host::Task) -> Result<(), Error> {
             detail.push_str(&format!("; … ({} files total)", total));
         }
         return Err(Error::Failed(format!(
-            "worktree '{abs}' has uncommitted changes or untracked files ({detail}); left it in place. Commit, stash or remove those changes first."
+            "worktree '{abs}' has uncommitted changes, untracked files, or ignored local files ({detail}); left it in place. Commit, stash, remove or relocate those files first."
         )));
     }
     let stderr = out.stderr.trim();
@@ -599,7 +607,10 @@ mod tests {
         let runs = _m.process_runs();
         let owned = owned_ws_a();
         assert_eq!(runs.len(), 3);
-        assert_eq!(runs[0].args, vec!["-C", &owned, "status", "--porcelain", "--untracked-files=normal"]);
+        assert_eq!(
+            runs[0].args,
+            vec!["-C", &owned, "status", "--porcelain", "--untracked-files=normal", "--ignored=traditional"]
+        );
         assert_eq!(runs[1].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
         assert_eq!(runs[2].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
     }
@@ -685,6 +696,41 @@ mod tests {
         let runs = _m.process_runs();
         assert_eq!(runs.len(), 1, "only the status inspection ran");
         assert!(runs[0].args.contains(&"status".to_string()));
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
+    }
+
+    #[test]
+    fn delete_refuses_worktree_with_ignored_local_files() {
+        // Ignored files (e.g. local env settings) are not shown by plain
+        // `git status --untracked-files=normal`, but `worktree remove --force`
+        // would delete them; the status check includes them and refuses.
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "!! .env.local\n!! config/local.toml\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let err = delete(&e, "/p/a", "ws", &task).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(m) if m.contains("ignored local files")
+                && m.contains(".env.local") && m.contains("config/local.toml")),
+            "unexpected error: {err}"
+        );
+        let runs = _m.process_runs();
+        assert_eq!(runs.len(), 1, "only the status inspection ran");
+        assert!(
+            runs[0].args.contains(&"--ignored=traditional".to_string()),
+            "status check must include ignored files"
+        );
         assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
     }
 
