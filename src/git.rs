@@ -268,6 +268,7 @@ pub fn inspect_dirty(
         return Ok(None);
     };
     let abs = recorded_worktree_abs(rel, project_path, workspace_folder)?;
+    ensure_no_initialized_submodules(&abs, task)?;
     dirty_worktree_at(&abs, task)
 }
 
@@ -315,6 +316,11 @@ pub fn delete_with_force(
 ) -> Result<(), Error> {
     if let Some(rel) = &entry.worktree_dir {
         let abs = recorded_worktree_abs(rel, project_path, workspace_folder)?;
+        // Conservative submodule guard: never remove a worktree containing
+        // initialized submodules, because their own ignored/untracked files
+        // are not visible from the top-level status check. Refuse even when
+        // `force` is set so no local files inside a submodule are lost.
+        ensure_no_initialized_submodules(&abs, task)?;
         if !force {
             if let Some(dirty) = dirty_worktree_at(&abs, task)? {
                 return Err(Error::Failed(format!(
@@ -331,6 +337,77 @@ pub fn delete_with_force(
         }
     }
     Ok(())
+}
+
+/// Refuse to clean a worktree that contains any initialized Git submodule.
+/// The top-level `git status --ignored` does not descend into submodules, so
+/// their local files cannot be reported safely; callers keep the worktree in
+/// place and ask the user to handle it manually. A missing worktree directory
+/// is tolerated so cleanup of an already-removed worktree still works.
+fn ensure_no_initialized_submodules(abs: &str, task: &host::Task) -> Result<(), Error> {
+    let out = run_args(
+        abs,
+        &["submodule".into(), "status".into(), "--recursive".into()],
+        task,
+        true,
+    )?;
+    if out.status == Some(0) {
+        let submodules = parse_initialized_submodules(&out.stdout);
+        if submodules.is_empty() {
+            return Ok(());
+        }
+        return Err(Error::Failed(format!(
+            "worktree '{abs}' contains initialized submodule(s) ({}); left it in place. Clean up or remove the worktree manually in Git first.",
+            submodules.join(", ")
+        )));
+    }
+    let stderr = out.stderr.trim();
+    let lower = stderr.to_lowercase();
+    if lower.contains("cannot change to")
+        || lower.contains("no such file or directory")
+        || lower.contains("does not exist")
+    {
+        return Ok(());
+    }
+    Err(Error::Failed(format!(
+        "cannot inspect submodules of worktree '{abs}' before removal; left it in place: {}",
+        if stderr.is_empty() {
+            format!("git submodule status failed (status {:?})", out.status)
+        } else {
+            stderr.to_string()
+        }
+    )))
+}
+
+/// Parse `git submodule status --recursive` output and return the relative
+/// paths of initialized submodules (`-` marks an uninitialized submodule).
+fn parse_initialized_submodules(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|raw| {
+            let line = raw.trim_end_matches(['\r', '\n']);
+            if line.trim().is_empty() {
+                return None;
+            }
+            let status = line.as_bytes()[0] as char;
+            if status == '-' {
+                return None;
+            }
+            let rest = &line[1..];
+            let (sha, after) = rest.split_once(' ')?;
+            if sha.is_empty() {
+                return None;
+            }
+            let mut path_part = after.trim_start();
+            if path_part.ends_with(')') {
+                if let Some((path, _)) = path_part.rsplit_once(" (") {
+                    path_part = path;
+                }
+            }
+            let path = path_part.trim_end();
+            (!path.is_empty()).then(|| path.to_string())
+        })
+        .collect()
 }
 
 /// Inspect a worktree for uncommitted changes, untracked files, or Git-ignored
@@ -724,13 +801,14 @@ mod tests {
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
         let owned = owned_ws_a();
-        assert_eq!(runs.len(), 3);
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0].args, vec!["-C", &owned, "submodule", "status", "--recursive"]);
         assert_eq!(
-            runs[0].args,
+            runs[1].args,
             vec!["-C", &owned, "status", "--porcelain", "--untracked-files=normal", "--ignored=traditional"]
         );
-        assert_eq!(runs[1].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
-        assert_eq!(runs[2].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
+        assert_eq!(runs[2].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
+        assert_eq!(runs[3].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
     }
 
     #[test]
@@ -754,7 +832,7 @@ mod tests {
         let e = delete_entry(Some("ws/a"), Some("main"), false);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 2, "status check then worktree remove");
+        assert_eq!(runs.len(), 3, "submodule guard, status check then worktree remove");
         assert!(runs.iter().any(|r| r.args.contains(&"remove".to_string())));
         assert!(!runs.iter().any(|r| r.args.contains(&"branch".to_string())));
     }
@@ -782,7 +860,7 @@ mod tests {
         let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 3, "status check, tolerated removal, then branch -D");
+        assert_eq!(runs.len(), 4, "submodule guard, status check, tolerated removal, then branch -D");
         assert!(runs.iter().any(|r| r.args.contains(&"branch".to_string())));
     }
 
@@ -793,7 +871,9 @@ mod tests {
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
-            if joined.contains("status") {
+            if joined.contains("submodule status") {
+                Ok(ok_git(&joined))
+            } else if joined.contains("status") {
                 Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
                     stdout: " M src/main.rs\n?? notes.txt\n".into(),
@@ -812,8 +892,9 @@ mod tests {
             "unexpected error: {err}"
         );
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 1, "only the status inspection ran");
-        assert!(runs[0].args.contains(&"status".to_string()));
+        assert_eq!(runs.len(), 2, "submodule guard then status inspection ran");
+        assert_eq!(runs[0].args[2..], ["submodule".to_string(), "status".to_string(), "--recursive".to_string()]);
+        assert!(runs[1].args.contains(&"status".to_string()));
         assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
     }
 
@@ -828,10 +909,11 @@ mod tests {
         delete_with_force(&e, "/p/a", "ws", true, &task).unwrap();
         let runs = _m.process_runs();
         let owned = owned_ws_a();
-        assert_eq!(runs.len(), 2, "force delete removes worktree then branch without another status check");
-        assert_eq!(runs[0].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
-        assert_eq!(runs[1].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
-        assert!(!runs.iter().any(|r| r.args.contains(&"status".to_string())));
+        assert_eq!(runs.len(), 3, "submodule guard, then force remove worktree and branch without a dirty status check");
+        assert_eq!(runs[0].args, vec!["-C", &owned, "submodule", "status", "--recursive"]);
+        assert_eq!(runs[1].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
+        assert_eq!(runs[2].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
+        assert!(!runs.iter().any(|r| r.args.contains(&"--porcelain".to_string())));
     }
 
     #[test]
@@ -842,7 +924,9 @@ mod tests {
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
-            if joined.contains("status") {
+            if joined.contains("submodule status") {
+                Ok(ok_git(&joined))
+            } else if joined.contains("status") {
                 Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
                     stdout: "!! .env.local\n!! config/local.toml\n".into(),
@@ -861,9 +945,9 @@ mod tests {
             "unexpected error: {err}"
         );
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 1, "only the status inspection ran");
+        assert_eq!(runs.len(), 2, "submodule guard then status inspection ran");
         assert!(
-            runs[0].args.contains(&"--ignored=traditional".to_string()),
+            runs[1].args.contains(&"--ignored=traditional".to_string()),
             "status check must include ignored files"
         );
         assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
@@ -928,6 +1012,88 @@ mod tests {
             assert!(delete(&e, "/p/a", "ws", &task).is_err(), "{rel} should be refused");
             assert!(_m.process_runs().is_empty(), "{rel} must not run Git");
         }
+    }
+
+    #[test]
+    fn parse_initialized_submodules_skips_uninitialized() {
+        let stdout = "\
+ 76e562cd38ce5a0ffff6de7a7468821f8ea5ed64 libs/foo (heads/master)
+-1111111111111111111111111111111111111111 libs/uninitialized
+U2222222222222222222222222222222222222222 libs/conflict
+ 3333333333333333333333333333333333333333 libs/nested/inner
+";
+        assert_eq!(
+            parse_initialized_submodules(stdout),
+            vec!["libs/foo", "libs/conflict", "libs/nested/inner"]
+        );
+        assert!(parse_initialized_submodules("").is_empty());
+        assert!(
+            parse_initialized_submodules("-1111111111111111111111111111111111111111 libs/foo\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn delete_refuses_worktree_with_initialized_submodule() {
+        // Conservative guard: a worktree containing an initialized submodule
+        // is never cleaned automatically, not even with force, because the
+        // submodule's own ignored files cannot be surfaced by top-level status.
+        for force in [false, true] {
+            let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+            let owned = owned_ws_a();
+            _m.on_process("git", move |args, _| {
+                let joined = args.join(" ");
+                if joined.contains("submodule status") {
+                    Ok(openidea_plugin::ProcessOutput {
+                        status: Some(0),
+                        stdout: format!(
+                            " 76e562cd38ce5a0ffff6de7a7468821f8ea5ed64 libs/foo (heads/master)\n"
+                        ),
+                        stderr: String::new(),
+                    })
+                } else {
+                    Ok(ok_git(&joined))
+                }
+            });
+            let task = openidea_plugin::host::begin_task("t", false);
+            let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+            let err = delete_with_force(&e, "/p/a", "ws", force, &task).unwrap_err();
+            assert!(
+                matches!(&err, Error::Failed(m) if m.contains("initialized submodule") && m.contains("libs/foo")),
+                "unexpected error: {err}"
+            );
+            let runs = _m.process_runs();
+            assert_eq!(runs.len(), 1, "only the submodule inspection ran");
+            assert_eq!(runs[0].args, vec!["-C", &owned, "submodule", "status", "--recursive"]);
+            assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
+        }
+    }
+
+    #[test]
+    fn delete_refuses_when_submodules_cannot_be_inspected() {
+        // Any failure to inspect submodules keeps the worktree in place.
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(128),
+                    stdout: String::new(),
+                    stderr: "fatal: unable to read submodule configuration".into(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        let err = delete_with_force(&e, "/p/a", "ws", true, &task).unwrap_err();
+        assert!(
+            matches!(&err, Error::Failed(m) if m.contains("cannot inspect submodules")),
+            "unexpected error: {err}"
+        );
+        let runs = _m.process_runs();
+        assert_eq!(runs.len(), 1);
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
     }
 
     #[test]

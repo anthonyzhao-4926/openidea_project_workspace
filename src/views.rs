@@ -1306,6 +1306,7 @@ mod tests {
         let write_root = format!("fs.write:{root}");
         let read_meta = format!("fs.read:{root}/{ws_name}/.openidea");
         let write_meta = format!("fs.write:{root}/{ws_name}/.openidea");
+        let write_branch = format!("fs.write:{root}/{ws_name}/.project_workspace");
         let mock = MockHost::install().with_capabilities(&[
             "process:git",
             "process:mkdir",
@@ -1314,6 +1315,7 @@ mod tests {
             write_root.as_str(),
             read_meta.as_str(),
             write_meta.as_str(),
+            write_branch.as_str(),
         ]);
         mock.on_process("mkdir", |_, _| Ok(ok_proc()));
         mock.on_process("rm", |_, _| Ok(ok_proc()));
@@ -1337,6 +1339,7 @@ mod tests {
         let write_root = format!("fs.write:{root}");
         let read_meta = format!("fs.read:{root}/{ws_name}/.openidea");
         let write_meta = format!("fs.write:{root}/{ws_name}/.openidea");
+        let write_branch = format!("fs.write:{root}/{ws_name}/.project_workspace");
         let mock = MockHost::install().with_capabilities(&[
             "process:git",
             "process:mkdir",
@@ -1345,6 +1348,7 @@ mod tests {
             write_root.as_str(),
             read_meta.as_str(),
             write_meta.as_str(),
+            write_branch.as_str(),
         ]);
         let dirs: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>> =
             std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
@@ -1757,6 +1761,7 @@ mod tests {
         let write_root = format!("fs.write:{root}");
         let read_root = format!("fs.read:{root}");
         let write_meta = format!("fs.write:{root}/{folder}/.openidea");
+        let write_branch = format!("fs.write:{root}/{folder}/.project_workspace");
         let _m = MockHost::install().with_capabilities(&[
             "process:git",
             "process:mkdir",
@@ -1765,6 +1770,7 @@ mod tests {
             write_root.as_str(),
             read_root.as_str(),
             write_meta.as_str(),
+            write_branch.as_str(),
         ]);
         _m.on_process("mkdir", |_, _| Ok(ok_proc()));
         _m.on_process("rm", |_, _| Ok(ok_proc()));
@@ -2015,6 +2021,9 @@ mod tests {
         let _m = install_workspace_host("ws");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                return Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() });
+            }
             if joined.contains("status") {
                 return Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -2051,6 +2060,9 @@ mod tests {
         let _m = install_workspace_host("ws");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                return Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() });
+            }
             if joined.contains("status") {
                 return Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -2085,6 +2097,9 @@ mod tests {
         let _m = install_workspace_host("ws");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                return Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() });
+            }
             if joined.contains("status") {
                 return Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -2111,6 +2126,41 @@ mod tests {
         assert_eq!(workspaces[0].entries[0].project_path, "/r/b");
         assert_eq!(_m.notifications().len(), 1);
         assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
+    }
+
+    #[test]
+    fn dialog_update_refuses_to_drop_worktree_with_initialized_submodule() {
+        // Conservative submodule policy: the worktree is kept even when the
+        // clean-worktree removal path would otherwise run.
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: " 76e562cd38ce5a0ffff6de7a7468821f8ea5ed64 libs/foo (heads/master)\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            if joined.contains("status") {
+                return Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() });
+            }
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string())), "submodule worktree is kept");
+        assert!(!runs.iter().any(|r| r.args.contains(&"-D".to_string())));
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 2, "the project with a submodule is kept in the workspace");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
+        let body = &_m.notifications()[0].body;
+        assert!(body.contains("initialized submodule") && body.contains("libs/foo"));
     }
 
     #[test]
@@ -2159,6 +2209,7 @@ mod tests {
         let write_root = format!("fs.write:{root}");
         let read_root = format!("fs.read:{root}");
         let write_old = format!("fs.write:{root}/ws/.openidea");
+        let write_branch = format!("fs.write:{root}/ws/.project_workspace");
         let _m = MockHost::install().with_capabilities(&[
             "process:git",
             "process:mkdir",
@@ -2167,6 +2218,7 @@ mod tests {
             write_root.as_str(),
             read_root.as_str(),
             write_old.as_str(),
+            write_branch.as_str(),
         ]);
         _m.on_process("mkdir", |_, _| Ok(ok_proc()));
         _m.on_process("rm", |_, _| Ok(ok_proc()));
@@ -2580,6 +2632,9 @@ mod tests {
         let _m = install_workspace_host("ws1");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                return Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() });
+            }
             if joined.contains("status") {
                 return Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -2607,6 +2662,9 @@ mod tests {
         let _m = install_workspace_host("ws1");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                return Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() });
+            }
             if joined.contains("status") {
                 return Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -2635,6 +2693,9 @@ mod tests {
         let _m = install_workspace_host("ws1");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
+            if joined.contains("submodule status") {
+                return Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() });
+            }
             if joined.contains("status") {
                 return Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
