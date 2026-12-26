@@ -45,6 +45,7 @@ Projects 面板位于 OpenIDEA 左侧，打开后自动扫描 `~/code_project` �
 
 工作区是一组项目及其配置的命名集合，保存在插件存储中，并在磁盘上生成 OpenIDEA 工作区目录。
 
+- **恢复历史工作区**：加载时会扫描 `~/code_project/.project_workspaces` 下已有的工作区清单并合并进存储，因此无论卸载重装还是直接覆盖更新导致插件存储丢失，历史工作区都会重新列出并持久化；已保存的记录不会重复，已删除（清单已移除）的工作区不会复活。若 worktree 的来源仓库或分支暂时无法通过 `git` 读取，仍会保留该路径作为普通项目列出。
 - **创建**：点击 **Workspaces** 标题右侧按钮打开弹窗，勾选多个项目，选择 worktree 或直接打开模式并设置分支名，命名后点击 **仅保存** 或 **保存并打开**。
 - **编辑**：点击工作区行的编辑按钮可修改名称与项目；存量项目的分支名会带出上一次的值并保持锁定、不可修改，已填写分支名的项目也不可切换 worktree/直接打开模式，批量分支输入框同样不可编辑；新增项目默认沿用上一次的新分支名且支持单独修改；增删项目会自动创建或清理对应的 worktree 与分支。
 - **打开**：点击工作区行，插件写入 `.openidea/workspace.json` 并在新窗口中一次性加载工作区中的所有项目。
@@ -68,7 +69,7 @@ Projects 面板位于 OpenIDEA 左侧，打开后自动扫描 `~/code_project` �
 - `storage`：保存手动添加的项目、工作区配置以及“添加项目提示”的关闭状态。
 - `fs.write:~/code_project/.project_workspaces`：写入工作区内的 `.openidea/workspace.json`，用于在 OpenIDEA 中打开整个工作区。
 - `fs.read:~/code_project`（可选）：扫描 `~/code_project` 下的一层项目目录。
-- `fs.read:~/code_project/.project_workspaces`（可选）：读取 `~/code_project/.project_workspaces` 下的工作区目录信息。
+- `fs.read:~/code_project/.project_workspaces`（可选）：扫描 `~/code_project/.project_workspaces` 下的历史工作区清单并读取工作区目录信息，用于重装或覆盖更新后恢复工作区列表。
 
 插件不申请网络能力（`network:` / `net:`），不会联网上传或下载任何数据。
 

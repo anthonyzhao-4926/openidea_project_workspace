@@ -6,10 +6,20 @@ const SHOW_PATH_KEY: &str = "show-project-path";
 const ADD_PROJECT_HINT_KEY: &str = "hide-add-project-hint";
 
 pub fn load_workspaces() -> Vec<Workspace> {
-    match host::storage::get(KEY) {
+    let mut workspaces = match host::storage::get(KEY) {
         Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_default(),
         _ => Vec::new(),
+    };
+    // Reinstalling or updating the plugin can reset `storage` while the
+    // OpenIdea workspace folders under the workspaces root remain on disk.
+    // Merge any historical workspace folders not already represented in
+    // storage and persist them so they stay listed on later loads.
+    let recovered = crate::recovery::recover_workspaces(&workspaces);
+    if !recovered.is_empty() {
+        workspaces.extend(recovered);
+        let _ = save_workspaces(&workspaces);
     }
+    workspaces
 }
 
 pub fn save_workspaces(workspaces: &[Workspace]) -> Result<(), Error> {

@@ -14,7 +14,7 @@
 
 use crate::model::WorkspaceEntry;
 use openidea_plugin::{Error, host};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,11 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MANIFEST: &str = ".openidea/workspace.json";
 
 /// On-disk OpenIdea workspace document (`version` is always 1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct Manifest {
-    version: u32,
-    name: String,
-    projects: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub name: String,
+    pub projects: Vec<String>,
 }
 
 /// Validate one path component used as a directory name under a trusted root.
@@ -190,6 +190,13 @@ pub fn manifest_path_for_folder(folder: &str) -> Result<String, Error> {
 #[cfg(test)]
 pub fn manifest_path(name: &str) -> Result<String, Error> {
     manifest_path_for_folder(&workspace_folder(name)?)
+}
+
+/// Read and parse `.openidea/workspace.json` from a workspace folder.
+pub fn read_manifest(folder: &str) -> Result<Manifest, Error> {
+    let folder = safe_segment(folder, "workspace folder")?;
+    let text = host::fs::read_file(&manifest_path_for_folder(&folder)?)?;
+    serde_json::from_str(&text).map_err(|e| Error::Invalid(format!("invalid workspace manifest: {e}")))
 }
 
 /// Directory OpenIdea should list for one entry: the worktree when the entry
