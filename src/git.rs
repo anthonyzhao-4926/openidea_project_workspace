@@ -287,12 +287,15 @@ impl BranchWithUniqueCommits {
 
 /// Check whether deleting `branch` would make commits unreachable. Runs
 /// `git rev-list --oneline` for the branch excluding itself and every branch
-/// in `branches_being_deleted` (plus all other refs via `--all`), so commits
-/// still reachable from a retained branch, remote-tracking ref, tag or stash
-/// do not count. Returns `Ok(None)` when the branch is already missing or has
-/// no unique commits, `Ok(Some(..))` when deleting it would hide commits, and
-/// `Err` when Git cannot be queried — callers must keep the branch/worktree
-/// in place on error.
+/// in `branches_being_deleted`, so commits still reachable from any retained
+/// branch, remote-tracking branch, tag or stash do not count. Retained refs
+/// are enumerated explicitly with `git for-each-ref` rather than `--all`:
+/// `--all` also walks a linked worktree's HEAD, which would make the branch
+/// checked out in the worktree being removed look "reachable" from itself.
+/// Returns `Ok(None)` when the branch is already missing or has no unique
+/// commits, `Ok(Some(..))` when deleting it would hide commits, and `Err`
+/// when Git cannot be queried — callers must keep the branch/worktree in
+/// place on error.
 pub fn inspect_branch_unique_commits(
     project_path: &str,
     branch: &str,
@@ -326,25 +329,45 @@ pub fn inspect_branch_unique_commits(
             )));
         }
     }
+    let refs_out = run_args(
+        project_path,
+        &["for-each-ref".into(), "--format=%(refname)".into()],
+        task,
+        true,
+    )?;
+    if refs_out.status != Some(0) {
+        let stderr = refs_out.stderr.trim();
+        return Err(Error::Failed(format!(
+            "cannot inspect refs before removing branch '{branch}'; left its worktree and branch in place: {}",
+            if stderr.is_empty() {
+                format!("git for-each-ref failed (status {:?})", refs_out.status)
+            } else {
+                stderr.to_string()
+            }
+        )));
+    }
+    let mut excluded: std::collections::HashSet<String> = branches_being_deleted
+        .iter()
+        .map(|b| format!("refs/heads/{b}"))
+        .collect();
+    excluded.insert(format!("refs/heads/{branch}"));
+    let retained_refs: Vec<String> = refs_out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !excluded.contains(*l))
+        .map(str::to_string)
+        .collect();
     let mut args: Vec<String> = vec![
         "rev-list".into(),
         "--oneline".into(),
         format!("--max-count={}", MAX_UNIQUE_BRANCH_COMMITS + 1),
         refname,
-        "--not".into(),
     ];
-    let mut excluded: Vec<String> = branches_being_deleted
-        .iter()
-        .filter(|b| b.as_str() != branch)
-        .cloned()
-        .collect();
-    excluded.push(branch.to_string());
-    excluded.sort();
-    excluded.dedup();
-    for b in excluded {
-        args.push(format!("--exclude=refs/heads/{b}"));
+    if !retained_refs.is_empty() {
+        args.push("--not".into());
+        args.extend(retained_refs);
     }
-    args.push("--all".into());
     let out = run_args(project_path, &args, task, true)?;
     if out.status != Some(0) {
         let stderr = out.stderr.trim();
@@ -926,13 +949,24 @@ mod tests {
         // Worktree entry with a created branch: worktree remove --force, then
         // branch -D, both via -C against the entry's repo.
         let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
-        _m.on_process("git", |args, _| Ok(ok_git(&args.join(" "))));
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("for-each-ref") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "refs/heads/main\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ok_git(&joined))
+            }
+        });
         let task = openidea_plugin::host::begin_task("t", false);
         let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
         delete(&e, "/p/a", "ws", &task).unwrap();
         let runs = _m.process_runs();
         let owned = owned_ws_a();
-        assert_eq!(runs.len(), 6);
+        assert_eq!(runs.len(), 7);
         assert_eq!(runs[0].args, vec!["-C", &owned, "submodule", "status", "--recursive"]);
         assert_eq!(
             runs[1].args,
@@ -944,6 +978,10 @@ mod tests {
         );
         assert_eq!(
             runs[3].args,
+            vec!["-C", "/p/a", "for-each-ref", "--format=%(refname)"]
+        );
+        assert_eq!(
+            runs[4].args,
             vec![
                 "-C",
                 "/p/a",
@@ -952,12 +990,11 @@ mod tests {
                 "--max-count=11",
                 "refs/heads/feat/x",
                 "--not",
-                "--exclude=refs/heads/feat/x",
-                "--all"
+                "refs/heads/main"
             ]
         );
-        assert_eq!(runs[4].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
-        assert_eq!(runs[5].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
+        assert_eq!(runs[5].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
+        assert_eq!(runs[6].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
     }
 
     #[test]
@@ -1011,7 +1048,7 @@ mod tests {
         let runs = _m.process_runs();
         assert_eq!(
             runs.len(),
-            6,
+            7,
             "submodule guard, status check, branch safety check, tolerated removal, then branch -D"
         );
         assert!(runs.iter().any(|r| r.args.contains(&"branch".to_string())));
@@ -1026,6 +1063,13 @@ mod tests {
                 Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
                     stdout: "0123456789abcdef\n".into(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("for-each-ref") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "refs/heads/main\nrefs/heads/feat/x\nrefs/heads/feat/y\nrefs/remotes/origin/main\n"
+                        .into(),
                     stderr: String::new(),
                 })
             } else if joined.contains("rev-list") {
@@ -1051,9 +1095,9 @@ mod tests {
         assert_eq!(unique.commits, vec!["abc1234 first commit", "def5678 second commit"]);
         assert!(!unique.truncated);
         let runs = _m.process_runs();
-        assert_eq!(runs.len(), 2);
+        assert_eq!(runs.len(), 3);
         assert_eq!(
-            runs[1].args,
+            runs[2].args,
             vec![
                 "-C",
                 "/p/a",
@@ -1062,12 +1106,12 @@ mod tests {
                 "--max-count=11",
                 "refs/heads/feat/x",
                 "--not",
-                "--exclude=refs/heads/feat/x",
-                "--exclude=refs/heads/feat/y",
-                "--all"
+                "refs/heads/main",
+                "refs/remotes/origin/main"
             ],
-            "all branches deleted in the same operation are excluded from retained refs"
+            "deleted branches are excluded and retained refs are passed explicitly (no --all)"
         );
+        assert!(!runs[2].args.iter().any(|a| a == "--all"));
     }
 
     #[test]
@@ -1113,7 +1157,7 @@ mod tests {
 
     #[test]
     fn inspect_branch_unique_commits_errors_when_git_fails() {
-        for fail_on in ["rev-parse", "rev-list"] {
+        for fail_on in ["rev-parse", "for-each-ref", "rev-list"] {
             let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
             _m.on_process("git", move |args, _| {
                 let joined = args.join(" ");

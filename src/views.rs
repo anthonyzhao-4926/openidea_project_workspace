@@ -2273,6 +2273,13 @@ mod tests {
         let _m = install_workspace_host("ws");
         _m.on_process("git", |args, _| {
             let joined = args.join(" ");
+            if joined.contains("for-each-ref") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "refs/heads/main\n".into(),
+                    stderr: String::new(),
+                });
+            }
             if joined.contains("rev-list") {
                 return Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -2298,9 +2305,14 @@ mod tests {
             "branch with unique commits is kept"
         );
         let rev_list = runs.iter().find(|r| r.args.contains(&"rev-list".to_string())).unwrap();
+        let not_at = rev_list.args.iter().position(|a| a == "--not");
         assert!(
-            rev_list.args.contains(&"--exclude=refs/heads/a-ws".to_string()),
-            "the branch being deleted is excluded from retained refs"
+            not_at.is_some()
+                && rev_list.args.get(not_at.unwrap() + 1).map(String::as_str) == Some("refs/heads/main")
+                && !rev_list.args.contains(&"--all".to_string())
+                && rev_list.args.iter().filter(|a| *a == "refs/heads/a-ws").count() == 1,
+            "the branch being deleted is excluded and retained refs are passed explicitly: {:?}",
+            rev_list.args
         );
         let workspaces = crate::store::load_workspaces();
         assert_eq!(workspaces[0].entries.len(), 2, "both projects remain in the workspace");
