@@ -1296,12 +1296,15 @@ mod tests {
     /// Host grants for creating / opening / deleting an OpenIdea workspace
     /// folder. The mock treats a directory as existing only when a grant names
     /// it or a file lives under it, so `fs.write` is granted on the manifest
-    /// directory as well as the workspaces root.
+    /// directory as well as the workspaces root. `fs.read` is scoped to the
+    /// manifest directory (not the workspaces root) so tests that delete a
+    /// workspace are not affected by the mock's no-op `rm` leaving the
+    /// manifest file behind for recovery scanning.
     fn install_workspace_host(ws_name: &str) -> MockHost {
         crate::workspace_file::set_test_folder_id(Some(ws_name.to_string()));
         let root = crate::settings::workspaces_root();
         let write_root = format!("fs.write:{root}");
-        let read_root = format!("fs.read:{root}");
+        let read_meta = format!("fs.read:{root}/{ws_name}/.openidea");
         let write_meta = format!("fs.write:{root}/{ws_name}/.openidea");
         let mock = MockHost::install().with_capabilities(&[
             "process:git",
@@ -1309,7 +1312,7 @@ mod tests {
             "process:rm",
             "storage",
             write_root.as_str(),
-            read_root.as_str(),
+            read_meta.as_str(),
             write_meta.as_str(),
         ]);
         mock.on_process("mkdir", |_, _| Ok(ok_proc()));
@@ -1332,7 +1335,7 @@ mod tests {
         crate::workspace_file::set_test_folder_id(Some(ws_name.to_string()));
         let root = crate::settings::workspaces_root();
         let write_root = format!("fs.write:{root}");
-        let read_root = format!("fs.read:{root}");
+        let read_meta = format!("fs.read:{root}/{ws_name}/.openidea");
         let write_meta = format!("fs.write:{root}/{ws_name}/.openidea");
         let mock = MockHost::install().with_capabilities(&[
             "process:git",
@@ -1340,7 +1343,7 @@ mod tests {
             "process:rm",
             "storage",
             write_root.as_str(),
-            read_root.as_str(),
+            read_meta.as_str(),
             write_meta.as_str(),
         ]);
         let dirs: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>> =

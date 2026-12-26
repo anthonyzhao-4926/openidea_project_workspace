@@ -45,6 +45,7 @@ The Projects panel lives on the left side of OpenIDEA and automatically scans on
 
 A workspace is a named collection of projects and their settings. It is stored in plugin storage and also produced as an OpenIDEA workspace folder on disk.
 
+- **Recover historical workspaces**: on load, workspace manifests under `~/code_project/.project_workspaces` are scanned and merged into storage, so historical workspaces are listed and persisted again even when uninstalling/reinstalling or overwriting the plugin loses plugin storage. Existing records are not duplicated, and deleted workspaces (whose manifests were removed) are not resurrected. If the source repository or branch of a worktree cannot be read via `git`, the path is still listed as a plain project.
 - **Create**: click the button on the right side of the **Workspaces** header to open the dialog, pick multiple projects, choose worktree or open-in-place mode and set branch names, then name it and click **Save only** or **Save and open**.
 - **Edit**: click the edit button on a workspace row to change its name and projects; existing projects keep their saved branch names locked and uneditable, projects with a branch name cannot switch between worktree and open-in-place mode, and the batch branch input is read-only; newly added projects default to the previous new branch name and can be edited individually; adding or removing projects creates or cleans up the corresponding worktrees and branches.
 - **Open**: click a workspace row to write `.openidea/workspace.json` and load all projects of the workspace at once in a new window.
@@ -68,7 +69,7 @@ The plugin requests only the capabilities needed for the features above. The hig
 - `storage`: persists manually added projects, workspace settings, and the dismissed state of the add-project hint.
 - `fs.write:~/code_project/.project_workspaces`: writes `.openidea/workspace.json` inside a workspace so OpenIDEA can open the whole workspace at once.
 - `fs.read:~/code_project` (optional): scans one level of project directories under `~/code_project`.
-- `fs.read:~/code_project/.project_workspaces` (optional): reads workspace directory information under `~/code_project/.project_workspaces`.
+- `fs.read:~/code_project/.project_workspaces` (optional): scans historical workspace manifests and reads workspace directory information under `~/code_project/.project_workspaces`, restoring the workspace list after reinstall or overwrite updates.
 
 The plugin requests no network capabilities (`network:` / `net:`) and does not upload or download any data.
 

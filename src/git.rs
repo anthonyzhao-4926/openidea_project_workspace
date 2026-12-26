@@ -84,6 +84,60 @@ pub fn worktree_dir_abs(rel: &str, project_path: &str) -> String {
     }
 }
 
+/// Recover the original project path and checked-out branch of a worktree
+/// directory from `git worktree list --porcelain`.
+///
+/// Used when rebuilding a workspace record from its on-disk manifest (which
+/// only contains project paths). The manifest path alone does not tell us
+/// which source repository a worktree belongs to or which branch it is on.
+/// Returns `None` when git cannot be queried, the output cannot be parsed, or
+/// `worktree_abs` is the main working tree rather than a linked worktree.
+pub fn recover_worktree_origin(worktree_abs: &str) -> Option<(String, Option<String>)> {
+    let args = vec![
+        "-C".to_string(),
+        worktree_abs.to_string(),
+        "worktree".to_string(),
+        "list".to_string(),
+        "--porcelain".to_string(),
+    ];
+    let out = host::run_process("git", &args, None).ok()?;
+    if out.status != Some(0) {
+        return None;
+    }
+    parse_worktree_origin(&out.stdout, worktree_abs)
+}
+
+fn parse_worktree_origin(stdout: &str, worktree_abs: &str) -> Option<(String, Option<String>)> {
+    let normalized = stdout.replace("\r\n", "\n");
+    let target = worktree_abs.trim_end_matches('/');
+    let blocks: Vec<&str> = normalized.split("\n\n").filter(|b| !b.trim().is_empty()).collect();
+    let first = *blocks.first()?;
+    let project_path = first
+        .lines()
+        .find_map(|line| line.strip_prefix("worktree "))
+        .map(|p| p.trim().trim_end_matches('/'))
+        .filter(|p| !p.is_empty())?;
+    if project_path == target {
+        return None;
+    }
+    let mut branch = None;
+    for block in blocks.iter().skip(1) {
+        let path = block
+            .lines()
+            .find_map(|line| line.strip_prefix("worktree "))
+            .map(|p| p.trim().trim_end_matches('/'));
+        if path == Some(target) {
+            branch = block
+                .lines()
+                .find_map(|line| line.strip_prefix("branch "))
+                .and_then(|b| b.trim().strip_prefix("refs/heads/"))
+                .map(str::to_string);
+            break;
+        }
+    }
+    Some((project_path.to_string(), branch))
+}
+
 /// Absolute path of the worktree the plugin creates for `project_path` in
 /// `workspace_folder`: `<workspaces_root>/<workspace_folder>/<project_folder>`.
 /// Both segments are validated and the result is checked to stay under the
@@ -892,6 +946,38 @@ branch refs/heads/feat/x
             Some("/p/a/~/code_project/.project_workspaces/ws/a")
         );
         assert_eq!(parse_linked_worktree_for_branch(stdout, "main"), None, "main tree is never a delete target");
+    }
+
+    #[test]
+    fn parse_worktree_origin_finds_source_repo_and_branch() {
+        let stdout = "\
+worktree /p/a
+HEAD abc
+branch refs/heads/main
+
+worktree /root/ws/a
+HEAD def
+branch refs/heads/feat/x
+";
+        assert_eq!(
+            parse_worktree_origin(stdout, "/root/ws/a/"),
+            Some(("/p/a".into(), Some("feat/x".into())))
+        );
+        assert_eq!(
+            parse_worktree_origin(&stdout.replace('\n', "\r\n"), "/root/ws/a"),
+            Some(("/p/a".into(), Some("feat/x".into()))),
+            "CRLF output is parsed too"
+        );
+        assert_eq!(
+            parse_worktree_origin(
+                "worktree /p/a\nHEAD abc\nbranch refs/heads/main\n\nworktree /root/ws/a\nHEAD def\ndetached\n",
+                "/root/ws/a"
+            ),
+            Some(("/p/a".into(), None)),
+            "detached worktree has no branch"
+        );
+        assert_eq!(parse_worktree_origin("worktree /root/ws/a\nHEAD abc\n", "/root/ws/a"), None);
+        assert_eq!(parse_worktree_origin("", "/root/ws/a"), None);
     }
 
     #[test]

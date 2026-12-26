@@ -1,6 +1,7 @@
 mod git;
 mod manual;
 mod model;
+mod recovery;
 mod scanner;
 mod settings;
 mod store;
