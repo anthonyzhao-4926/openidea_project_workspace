@@ -171,12 +171,54 @@ fn run_args(
     host::run_process("git", &args, None)
 }
 
+/// A worktree that would lose local files if force-removed, with the
+/// `git status --porcelain` lines describing them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirtyWorktree {
+    pub abs: String,
+    pub entries: Vec<String>,
+}
+
+impl DirtyWorktree {
+    /// The affected paths, capped at `max` entries plus a total count.
+    pub fn lines(&self, max: usize) -> Vec<String> {
+        let total = self.entries.len();
+        let mut lines: Vec<String> = self.entries.iter().take(max).cloned().collect();
+        if total > max {
+            lines.push(format!("… ({} files total)", total));
+        }
+        lines
+    }
+
+    pub fn summary(&self, max: usize) -> String {
+        self.lines(max).join("; ")
+    }
+}
+
+/// Inspect one entry's worktree for uncommitted changes, untracked files, or
+/// Git-ignored local files. Returns `None` for an open-mode entry, a clean
+/// worktree, or a missing worktree directory; `Err` when ownership or status
+/// cannot be verified.
+pub fn inspect_dirty(
+    entry: &WorkspaceEntry,
+    project_path: &str,
+    workspace_folder: &str,
+    task: &host::Task,
+) -> Result<Option<DirtyWorktree>, Error> {
+    let Some(rel) = &entry.worktree_dir else {
+        return Ok(None);
+    };
+    let abs = recorded_worktree_abs(rel, project_path, workspace_folder)?;
+    dirty_worktree_at(&abs, task)
+}
+
 /// Delete one entry's on-disk artifacts: first verify the worktree has no
-/// uncommitted changes, untracked files, or ignored local files, then
-/// `git worktree remove --force <abs>` for a worktree entry (removes the worktree
-/// folder plus git's worktree metadata), then `git branch -D <branch>` when
-/// the entry created its branch (create_branch). An open-mode entry has no
-/// artifacts and returns `Ok(())` without running git.
+/// uncommitted changes, untracked files, or ignored local files (unless the
+/// user explicitly confirmed `force`), then `git worktree remove --force
+/// <abs>` for a worktree entry (removes the worktree folder plus git's
+/// worktree metadata), then `git branch -D <branch>` when the entry created
+/// its branch (create_branch). An open-mode entry has no artifacts and
+/// returns `Ok(())` without running git.
 ///
 /// The recorded worktree must be the exact path owned by
 /// `workspace_folder` for `project_path`; any other recorded path is refused
@@ -189,19 +231,39 @@ fn run_args(
 ///
 /// `branch -D` runs only when worktree removal succeeded (or was a no-op):
 /// a half-deleted entry (folder gone, branch kept) is safer than the
-/// reverse. If `-D` then reports the branch is still checked out in another
-/// worktree, that worktree is the real on-disk location (for example a
-/// leftover created while `~` was left unexpanded) and is removed before
-/// retrying `-D`. The main working tree is never removed.
+/// reverse. If `-D` reports the branch is still checked out in another
+/// worktree, that worktree is left in place and the error reports where it
+/// is. The main working tree is never removed.
+#[cfg(test)]
 pub fn delete(
     entry: &WorkspaceEntry,
     project_path: &str,
     workspace_folder: &str,
     task: &host::Task,
 ) -> Result<(), Error> {
+    delete_with_force(entry, project_path, workspace_folder, false, task)
+}
+
+/// [`delete`] with an explicit `force` flag. Callers must only pass `force =
+/// true` after showing the user the dirty paths returned by [`inspect_dirty`]
+/// and receiving explicit confirmation.
+pub fn delete_with_force(
+    entry: &WorkspaceEntry,
+    project_path: &str,
+    workspace_folder: &str,
+    force: bool,
+    task: &host::Task,
+) -> Result<(), Error> {
     if let Some(rel) = &entry.worktree_dir {
         let abs = recorded_worktree_abs(rel, project_path, workspace_folder)?;
-        ensure_worktree_clean(&abs, task)?;
+        if !force {
+            if let Some(dirty) = dirty_worktree_at(&abs, task)? {
+                return Err(Error::Failed(format!(
+                    "worktree '{abs}' has uncommitted changes, untracked files, or ignored local files ({}); left it in place. Commit, stash, remove or relocate those files first.",
+                    dirty.summary(5)
+                )));
+            }
+        }
         remove_worktree(project_path, &abs, task)?;
         if entry.create_branch {
             if let Some(b) = &entry.branch {
@@ -212,12 +274,12 @@ pub fn delete(
     Ok(())
 }
 
-/// Refuse to force-remove a worktree that has uncommitted changes, untracked
-/// files, or Git-ignored local files. Ignored files are included because
-/// `worktree remove --force` would delete them too (for example local `.env`
-/// files). A missing worktree directory is tolerated so cleanup of an
-/// already-removed worktree still works.
-fn ensure_worktree_clean(abs: &str, task: &host::Task) -> Result<(), Error> {
+/// Inspect a worktree for uncommitted changes, untracked files, or Git-ignored
+/// local files. Ignored files are included because `worktree remove --force`
+/// would delete them too (for example local `.env` files). A missing worktree
+/// directory is tolerated so cleanup of an already-removed worktree still
+/// works.
+fn dirty_worktree_at(abs: &str, task: &host::Task) -> Result<Option<DirtyWorktree>, Error> {
     let out = run_args(
         abs,
         &[
@@ -230,19 +292,16 @@ fn ensure_worktree_clean(abs: &str, task: &host::Task) -> Result<(), Error> {
         true,
     )?;
     if out.status == Some(0) {
-        if out.stdout.trim().is_empty() {
-            return Ok(());
+        let entries: Vec<String> = out
+            .stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        if entries.is_empty() {
+            return Ok(None);
         }
-        let mut lines: Vec<&str> = out.stdout.lines().filter(|l| !l.trim().is_empty()).collect();
-        let total = lines.len();
-        lines.truncate(5);
-        let mut detail = lines.join("; ");
-        if total > 5 {
-            detail.push_str(&format!("; … ({} files total)", total));
-        }
-        return Err(Error::Failed(format!(
-            "worktree '{abs}' has uncommitted changes, untracked files, or ignored local files ({detail}); left it in place. Commit, stash, remove or relocate those files first."
-        )));
+        return Ok(Some(DirtyWorktree { abs: abs.to_string(), entries }));
     }
     let stderr = out.stderr.trim();
     let lower = stderr.to_lowercase();
@@ -250,7 +309,7 @@ fn ensure_worktree_clean(abs: &str, task: &host::Task) -> Result<(), Error> {
         || lower.contains("no such file or directory")
         || lower.contains("does not exist")
     {
-        return Ok(());
+        return Ok(None);
     }
     Err(Error::Failed(format!(
         "cannot inspect worktree '{abs}' before removal; left it in place: {}",
@@ -697,6 +756,23 @@ mod tests {
         assert_eq!(runs.len(), 1, "only the status inspection ran");
         assert!(runs[0].args.contains(&"status".to_string()));
         assert!(!runs.iter().any(|r| r.args.contains(&"remove".to_string()) || r.args.contains(&"-D".to_string())));
+    }
+
+    #[test]
+    fn delete_with_force_skips_status_check() {
+        // Force deletion is only used after the caller listed the dirty paths
+        // and got explicit confirmation, so it goes straight to removal.
+        let _m = openidea_plugin::mock::MockHost::install().with_capabilities(&["process:git"]);
+        _m.on_process("git", |args, _| Ok(ok_git(&args.join(" "))));
+        let task = openidea_plugin::host::begin_task("t", false);
+        let e = delete_entry(Some("ws/a"), Some("feat/x"), true);
+        delete_with_force(&e, "/p/a", "ws", true, &task).unwrap();
+        let runs = _m.process_runs();
+        let owned = owned_ws_a();
+        assert_eq!(runs.len(), 2, "force delete removes worktree then branch without another status check");
+        assert_eq!(runs[0].args, vec!["-C", "/p/a", "worktree", "remove", "--force", &owned]);
+        assert_eq!(runs[1].args, vec!["-C", "/p/a", "branch", "-D", "feat/x"]);
+        assert!(!runs.iter().any(|r| r.args.contains(&"status".to_string())));
     }
 
     #[test]
