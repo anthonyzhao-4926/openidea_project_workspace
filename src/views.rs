@@ -353,6 +353,7 @@ fn delete_entry_owned(
     ws_name: &str,
     ws_folder: &str,
     entry: &crate::model::WorkspaceEntry,
+    force: bool,
     task: &host::Task,
 ) -> Result<(), Error> {
     if let Some(other) = worktree_shared_with_other(all, ws_name, entry) {
@@ -361,7 +362,81 @@ fn delete_entry_owned(
             "worktree '{rel}' is also referenced by workspace '{other}'; left it in place"
         )));
     }
-    crate::git::delete(entry, &entry.project_path, ws_folder, task)
+    crate::git::delete_with_force(entry, &entry.project_path, ws_folder, force, task)
+}
+
+/// Format dirty worktrees and their affected paths for a confirmation dialog
+/// or notification.
+fn format_dirty_details(dirty: &[(String, crate::git::DirtyWorktree)]) -> String {
+    dirty
+        .iter()
+        .map(|(project, d)| {
+            let paths = d
+                .lines(20)
+                .into_iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("• {project} ({})\n{paths}", d.abs)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Ask the user to explicitly confirm force-removing dirty worktrees after
+/// listing every affected worktree and its files. Cancelling leaves all
+/// worktrees, branches and records untouched.
+fn confirm_force_remove(
+    operation: &str,
+    dirty: &[(String, crate::git::DirtyWorktree)],
+) -> Result<bool, Error> {
+    let details = format_dirty_details(dirty);
+    let noun = if dirty.len() == 1 { "worktree" } else { "worktrees" };
+    host::confirm(
+        "Force remove worktrees",
+        &format!(
+            "{operation} will permanently delete {} {noun} that contain uncommitted changes, untracked files, or ignored local files:\n\n{details}\n\nThis cannot be undone. Force remove them anyway?",
+            dirty.len()
+        ),
+    )
+}
+
+fn cancel_force_notice(operation: &str, dirty: &[(String, crate::git::DirtyWorktree)]) -> String {
+    let details = format_dirty_details(dirty);
+    format!(
+        "{operation} was cancelled: force removal was not confirmed. The following worktree(s) with uncommitted changes, untracked files, or ignored local files were left in place:\n{details}"
+    )
+}
+
+/// Inspect entries that are about to be deleted. Shared worktrees and
+/// ownership/status errors are reported as failures; dirty worktrees are
+/// returned so the caller can ask for one explicit force confirmation before
+/// mutating anything.
+fn collect_dirty_removals(
+    all: &[crate::model::Workspace],
+    ws_name: &str,
+    ws_folder: &str,
+    entries: &[crate::model::WorkspaceEntry],
+    task: &host::Task,
+) -> (Vec<(String, crate::git::DirtyWorktree)>, Vec<(String, String)>) {
+    let mut dirty = Vec::new();
+    let mut failures = Vec::new();
+    for entry in entries {
+        if let Some(other) = worktree_shared_with_other(all, ws_name, entry) {
+            let rel = entry.worktree_dir.as_deref().unwrap_or("");
+            failures.push((
+                ui::basename(&entry.project_path),
+                format!("worktree '{rel}' is also referenced by workspace '{other}'; left it in place"),
+            ));
+            continue;
+        }
+        match crate::git::inspect_dirty(entry, &entry.project_path, ws_folder, task) {
+            Ok(Some(d)) => dirty.push((entry.project_path.clone(), d)),
+            Ok(None) => {}
+            Err(err) => failures.push((ui::basename(&entry.project_path), err.to_string())),
+        }
+    }
+    (dirty, failures)
 }
 
 fn handle_message(main: &mut crate::Main, msg: ui::Message) -> Result<(), Error> {
@@ -572,14 +647,44 @@ fn delete_workspace(main: &mut crate::Main, name: String) -> Result<(), Error> {
             }
         }
     };
+    let mut force_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     if exclusive {
+        let (dirty, preflight_failures) =
+            collect_dirty_removals(&all, &ws.name, &ws_folder, &ws.entries, &task);
+        if !preflight_failures.is_empty() {
+            failures.extend(preflight_failures);
+            all_ok = false;
+        } else if !dirty.is_empty() {
+            let operation = format!("Deleting workspace '{name}'");
+            if !confirm_force_remove(&operation, &dirty)? {
+                host::notify(
+                    openidea_plugin::NotificationLevel::Warning,
+                    "Project Workspace",
+                    &cancel_force_notice(&operation, &dirty),
+                );
+                main.state = refresh_state();
+                return Ok(());
+            }
+            for (project, _) in &dirty {
+                force_paths.insert(project.clone());
+            }
+        }
+    }
+    if exclusive && all_ok {
         for (i, e) in ws.entries.iter().enumerate() {
             if task.is_cancelled() {
                 all_ok = false;
                 break;
             }
             task.report(i as u32, Some(total), Some(&e.project_path));
-            if let Err(err) = delete_entry_owned(&all, &ws.name, &ws_folder, e, &task) {
+            if let Err(err) = delete_entry_owned(
+                &all,
+                &ws.name,
+                &ws_folder,
+                e,
+                force_paths.contains(&e.project_path),
+                &task,
+            ) {
                 if matches!(err, Error::Cancelled) {
                     all_ok = false;
                     break;
@@ -867,6 +972,49 @@ fn update_workspace(
     }
 
     let task = host::begin_task("Updating workspace", true);
+    let removal_entries: Vec<crate::model::WorkspaceEntry> = old
+        .entries
+        .iter()
+        .filter(|old_entry| match entries.iter().find(|ce| ce.path == old_entry.project_path) {
+            None => true,
+            Some(ce) => !entry_matches_dialog(old_entry, &keep_existing_branch(old_entry, ce)),
+        })
+        .cloned()
+        .collect();
+    let (dirty, preflight_failures) =
+        collect_dirty_removals(&all, &old.name, &stable_folder, &removal_entries, &task);
+    if !preflight_failures.is_empty() {
+        let details = preflight_failures
+            .iter()
+            .map(|(n, e)| format!("• {n}: {e}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        host::notify(
+            openidea_plugin::NotificationLevel::Warning,
+            "Project Workspace",
+            &format!(
+                "Workspace '{original_name}' was not updated; nothing was changed because some worktrees could not be cleaned up:\n{details}"
+            ),
+        );
+        main.state = refresh_state();
+        return Ok(());
+    }
+    let mut force_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !dirty.is_empty() {
+        let operation = format!("Updating workspace '{original_name}'");
+        if !confirm_force_remove(&operation, &dirty)? {
+            host::notify(
+                openidea_plugin::NotificationLevel::Warning,
+                "Project Workspace",
+                &cancel_force_notice(&operation, &dirty),
+            );
+            main.state = refresh_state();
+            return Ok(());
+        }
+        for (project, _) in &dirty {
+            force_paths.insert(project.clone());
+        }
+    }
     let mut next_entries = Vec::new();
     let mut failures = Vec::new();
     let total = (old.entries.len() + entries.len()) as u32;
@@ -883,7 +1031,14 @@ fn update_workspace(
             .find(|ce| ce.path == old_entry.project_path)
             .map(|ce| keep_existing_branch(old_entry, ce));
         match wanted {
-            None => match delete_entry_owned(&all, &old.name, &stable_folder, old_entry, &task) {
+            None => match delete_entry_owned(
+                &all,
+                &old.name,
+                &stable_folder,
+                old_entry,
+                force_paths.contains(&old_entry.project_path),
+                &task,
+            ) {
                 Ok(()) => {}
                 Err(Error::Cancelled) => {
                     next_entries.push(old_entry.clone());
@@ -897,7 +1052,14 @@ fn update_workspace(
             Some(ce) if entry_matches_dialog(old_entry, &ce) => {
                 next_entries.push(old_entry.clone());
             }
-            Some(ce) => match delete_entry_owned(&all, &old.name, &stable_folder, old_entry, &task) {
+            Some(ce) => match delete_entry_owned(
+                &all,
+                &old.name,
+                &stable_folder,
+                old_entry,
+                force_paths.contains(&old_entry.project_path),
+                &task,
+            ) {
                 Ok(()) => match apply_dialog_entry(&stable_folder, &ce, &task) {
                     Ok(entry) => next_entries.push(entry),
                     Err(Error::Cancelled) => break,
@@ -1924,6 +2086,39 @@ mod tests {
     }
 
     #[test]
+    fn dialog_update_force_removes_dirty_worktree_after_confirmation() {
+        let _m = install_workspace_host("ws");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: " M dirty.txt\n?? untracked.txt\n!! .env.local\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        seed_workspace("ws", vec![wt_entry("/r/a", "ws/a", "a-ws"), open_entry("/r/b")]);
+        _m.answer_next_prompt(Some(&[])); // explicit force confirmation → yes
+        let mut main = crate::Main::default();
+        let payload = r#"{"t":"update","originalName":"ws","name":"ws","open":false,"entries":[
+            {"path":"/r/b","name":"b","worktree":false,"branch":""}]}"#;
+        main.handle(EDIT_DIALOG_ID, ViewEvent::Message(payload.into()), &_m.invocation()).unwrap();
+        let runs = _m.process_runs();
+        assert!(
+            runs.iter().any(|r| r.args.contains(&"remove".to_string()) && r.args.contains(&"/r/a".to_string())),
+            "confirmed dirty worktree is force-removed"
+        );
+        assert!(runs.iter().any(|r| r.args.contains(&"-D".to_string())), "its branch is deleted");
+        let workspaces = crate::store::load_workspaces();
+        assert_eq!(workspaces[0].entries.len(), 1);
+        assert_eq!(workspaces[0].entries[0].project_path, "/r/b");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
+    }
+
+    #[test]
     fn dialog_update_removal_succeeds_when_branch_already_missing() {
         // Removing an entry whose worktree is gone and whose branch was
         // already deleted must succeed: the workspace drops the project and
@@ -2438,6 +2633,34 @@ mod tests {
         assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Warning);
         let body = &_m.notifications()[0].body;
         assert!(body.contains("ignored local files") && body.contains(".env.local"));
+    }
+
+    #[test]
+    fn ws_delete_force_removes_dirty_worktree_after_confirmation() {
+        let _m = install_workspace_host("ws1");
+        _m.on_process("git", |args, _| {
+            let joined = args.join(" ");
+            if joined.contains("status") {
+                return Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "!! .env.local\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        seed_ws(vec![wt_entry("/r/a", "ws1/a", "a-ws")]);
+        let inv = _m.invocation();
+        let mut main = crate::Main { state: ViewState::Loading, ..Default::default() };
+        _m.answer_next_prompt(Some(&[])); // delete confirmation → true
+        _m.answer_next_prompt(Some(&[])); // explicit force confirmation → true
+        main.handle(VIEW_ID, ViewEvent::Message(r#"{"t":"ws-delete","name":"ws1"}"#.into()), &inv).unwrap();
+        let runs = _m.process_runs();
+        assert!(runs.iter().any(|r| r.args.contains(&"remove".to_string())), "confirmed dirty worktree is removed");
+        assert!(runs.iter().any(|r| r.args.contains(&"-D".to_string())), "its branch is deleted");
+        assert!(crate::store::load_workspaces().is_empty(), "record removed after confirmed force cleanup");
+        assert_eq!(_m.notifications().len(), 1);
+        assert_eq!(_m.notifications()[0].level, openidea_plugin::NotificationLevel::Info);
     }
 
     #[test]
